@@ -3,17 +3,104 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import type {
   ConversationFilters,
   ConversationListItem,
+  EditableSyncSettings,
   LiveRateLimitSnapshot,
   MenuBarPopupSnapshot,
   OverviewBucket,
   OverviewResponse,
   QuotaTrendPoint,
+  RateLimitWindowSnapshot,
   SubscriptionProfile,
   SyncSettings,
 } from './types'
 
-function bucketUsesAnchor(bucket: OverviewBucket) {
-  return !['five_hour', 'seven_day', 'custom', 'total'].includes(bucket)
+export const USAGE_BUCKETS: OverviewBucket[] = [
+  'five_hour',
+  'day',
+  'seven_day',
+  'week',
+  'subscription_month',
+  'month',
+  'year',
+  'custom',
+  'total',
+]
+
+interface UsageWindowSelection {
+  bucket: OverviewBucket
+  anchor?: string | null
+  customStart?: string | null
+  customEnd?: string | null
+  search?: string | null
+  liveWindowOffset?: number | null
+}
+
+export interface UsageWindowQuery {
+  bucket: OverviewBucket
+  anchor: string | null
+  customStart: string | null
+  customEnd: string | null
+  search: string | null
+  liveWindowOffset: number
+  queryKey: string
+  isLiveBucket: boolean
+  isCurrentLiveWindow: boolean
+}
+
+export function isLiveUsageBucket(bucket: OverviewBucket) {
+  return bucket === 'five_hour' || bucket === 'seven_day'
+}
+
+export function bucketUsesAnchorInput(bucket: OverviewBucket) {
+  return !isLiveUsageBucket(bucket) && bucket !== 'custom' && bucket !== 'total'
+}
+
+export function resolveUsageWindowQuery(selection: UsageWindowSelection): UsageWindowQuery {
+  const isLiveBucket = isLiveUsageBucket(selection.bucket)
+  const liveWindowOffset = isLiveBucket ? Math.max(0, selection.liveWindowOffset ?? 0) : 0
+  const anchor = bucketUsesAnchorInput(selection.bucket) ? selection.anchor ?? null : null
+  const customStart = selection.bucket === 'custom' ? selection.customStart ?? null : null
+  const customEnd = selection.bucket === 'custom' ? selection.customEnd ?? null : null
+  const search = selection.search ?? null
+
+  return {
+    bucket: selection.bucket,
+    anchor,
+    customStart,
+    customEnd,
+    search,
+    liveWindowOffset,
+    queryKey: [
+      selection.bucket,
+      anchor ?? '',
+      customStart ?? '',
+      customEnd ?? '',
+      search ?? '',
+      String(liveWindowOffset),
+    ].join('::'),
+    isLiveBucket,
+    isCurrentLiveWindow: isLiveBucket && liveWindowOffset === 0,
+  }
+}
+
+export function selectUsageRateLimitWindow(
+  liveRateLimits: LiveRateLimitSnapshot | null,
+  bucket: OverviewBucket,
+): RateLimitWindowSnapshot | null {
+  if (!liveRateLimits) return null
+  if (bucket === 'five_hour') return liveRateLimits.primary
+  if (bucket === 'seven_day') return liveRateLimits.secondary
+  return null
+}
+
+function usageWindowCommandArgs(query: UsageWindowQuery) {
+  return {
+    bucket: query.bucket,
+    anchor: query.anchor,
+    customStart: query.customStart,
+    customEnd: query.customEnd,
+    liveWindowOffset: query.liveWindowOffset,
+  }
 }
 
 function nowIso() {
@@ -96,7 +183,7 @@ function createMockOverview(
   const resolvedAnchor =
     bucket === 'custom'
       ? customStart ?? timestamp.slice(0, 10)
-      : bucketUsesAnchor(bucket)
+      : bucketUsesAnchorInput(bucket)
         ? anchor ?? timestamp.slice(0, 10)
         : timestamp.slice(0, 10)
   return {
@@ -224,39 +311,23 @@ export async function getOverview(
   customStart?: string | null,
   customEnd?: string | null,
 ): Promise<OverviewResponse> {
+  const query = resolveUsageWindowQuery({ bucket, anchor, customStart, customEnd })
   return invokeOrMock(
     'getOverview',
-    {
-      bucket,
-      anchor: bucketUsesAnchor(bucket) ? anchor ?? null : null,
-      customStart: bucket === 'custom' ? customStart ?? null : null,
-      customEnd: bucket === 'custom' ? customEnd ?? null : null,
-      liveWindowOffset: null,
-    },
-    () => createMockOverview(bucket, anchor, customStart, customEnd),
+    usageWindowCommandArgs(query),
+    () => createMockOverview(query.bucket, query.anchor, query.customStart, query.customEnd),
   )
 }
 
-export async function loadDashboard(
-  bucket: OverviewBucket,
-  anchor?: string | null,
-  search?: string | null,
-  liveWindowOffset?: number | null,
-  customStart?: string | null,
-  customEnd?: string | null,
-): Promise<import('./types').DashboardSnapshot> {
+export async function loadDashboard(query: UsageWindowQuery): Promise<import('./types').DashboardSnapshot> {
   return invokeOrMock(
     'loadDashboard',
     {
-      bucket,
-      anchor: bucketUsesAnchor(bucket) ? anchor ?? null : null,
-      customStart: bucket === 'custom' ? customStart ?? null : null,
-      customEnd: bucket === 'custom' ? customEnd ?? null : null,
-      search: search ?? null,
-      liveWindowOffset: liveWindowOffset ?? null,
+      ...usageWindowCommandArgs(query),
+      search: query.search,
     },
     () => ({
-      overview: createMockOverview(bucket, anchor, customStart, customEnd),
+      overview: createMockOverview(query.bucket, query.anchor, query.customStart, query.customEnd),
       conversations: [] as ConversationListItem[],
       syncSettings: createMockSyncSettings(),
       subscriptionProfile: createMockSubscriptionProfile(),
@@ -299,8 +370,11 @@ export async function getSyncSettings() {
   return invokeOrMock('getSyncSettings', {}, createMockSyncSettings)
 }
 
-export async function updateSyncSettings(payload: SyncSettings) {
-  return invokeOrMock('updateSyncSettings', { payload }, () => payload)
+export async function updateSyncSettings(payload: EditableSyncSettings): Promise<SyncSettings> {
+  return invokeOrMock('updateSyncSettings', { payload }, () => ({
+    ...createMockSyncSettings(),
+    ...payload,
+  }))
 }
 
 export async function getSubscriptionProfile() {

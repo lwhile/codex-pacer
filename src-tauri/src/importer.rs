@@ -3,214 +3,234 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use chrono::{Local, LocalResult, TimeZone, Timelike};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use walkdir::WalkDir;
 
-use crate::database::{
-  bool_to_i64, get_sync_settings, init_db, now_utc_string, open_connection,
-  replace_session_rate_limit_samples, set_last_scan_completed, set_last_scan_started,
+#[cfg(test)]
+use crate::codex_session_source::{diff_usage, is_zero_delta};
+use crate::codex_session_source::{
+    fallback_session_id_from_filename, replay_codex_session_source, CodexSessionSource,
+    SessionUsageDelta,
 };
-use crate::models::{RateLimitSampleRecord, RawSession, ScanResult, TokenUsage, UsageSnapshot};
+use crate::database::{
+    bool_to_i64, get_sync_settings, init_db, now_utc_string, open_connection,
+    replace_session_rate_limit_samples, set_last_scan_completed, set_last_scan_started,
+};
+use crate::models::{RateLimitSampleRecord, RawSession, ScanResult, TokenUsage};
 use crate::pricing::{
-  calculate_value_usd, load_catalog_map, normalize_model_id, resolve_pricing, seed_pricing_catalog,
+    load_model_economics, normalize_model_id, seed_pricing_catalog, ModelEconomics,
 };
 
 #[derive(Debug, Clone)]
 struct SessionFile {
-  path: PathBuf,
-  bucket: String,
-  file_size: i64,
-  file_mtime_ms: i64,
+    path: PathBuf,
+    bucket: String,
+    file_size: i64,
+    file_mtime_ms: i64,
 }
 
 #[derive(Debug, Clone)]
 struct ParsedSession {
-  raw_session: RawSession,
-  snapshots: Vec<UsageSnapshot>,
-  rate_limit_samples: Vec<RateLimitSampleRecord>,
-  explicit_fast_mode: Option<bool>,
-  latest_plan_type: Option<String>,
-  last_model_id: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-struct SessionMetaCandidate {
-  session_id: String,
-  parent_session_id: Option<String>,
-  agent_nickname: Option<String>,
-  agent_role: Option<String>,
+    raw_session: RawSession,
+    usage_deltas: Vec<SessionUsageDelta>,
+    rate_limit_samples: Vec<RateLimitSampleRecord>,
+    explicit_fast_mode: Option<bool>,
+    latest_plan_type: Option<String>,
+    last_model_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct ExistingSessionRelation {
-  exists: bool,
-  parent_session_id: Option<String>,
-  child_count: usize,
+    exists: bool,
+    parent_session_id: Option<String>,
+    child_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TopologyMaintenance {
-  None,
-  InsertRootLink,
-  RecomputeAll,
+    None,
+    InsertRootLink,
+    RecomputeAll,
 }
 
 enum SessionParseError {
-  Fatal(String),
+    Fatal(String),
 }
 
 const TOKEN_USAGE_MONOTONIC_REPAIR_KEY: &str = "token_usage_monotonic_v2";
 
-pub fn perform_scan(db_path: &Path, codex_home_override: Option<String>) -> Result<ScanResult, String> {
-  let mut conn = open_connection(db_path).map_err(|error| error.to_string())?;
-  init_db(&conn).map_err(|error| error.to_string())?;
-  seed_pricing_catalog(&conn).map_err(|error| error.to_string())?;
+pub fn perform_scan(
+    db_path: &Path,
+    codex_home_override: Option<String>,
+) -> Result<ScanResult, String> {
+    let mut conn = open_connection(db_path).map_err(|error| error.to_string())?;
+    init_db(&conn).map_err(|error| error.to_string())?;
+    seed_pricing_catalog(&conn).map_err(|error| error.to_string())?;
 
-  let codex_home = resolve_codex_home(&conn, codex_home_override)?;
-  let scan_started_at = now_utc_string();
-  set_last_scan_started(&conn, &scan_started_at).map_err(|error| error.to_string())?;
+    let codex_home = resolve_codex_home(&conn, codex_home_override)?;
+    let scan_started_at = now_utc_string();
+    set_last_scan_started(&conn, &scan_started_at).map_err(|error| error.to_string())?;
 
-  let session_files = collect_session_files(&codex_home);
-  let present_paths: HashSet<String> = session_files
-    .iter()
-    .map(|item| item.path.to_string_lossy().to_string())
-    .collect();
+    let session_files = collect_session_files(&codex_home);
+    let present_paths: HashSet<String> = session_files
+        .iter()
+        .map(|item| item.path.to_string_lossy().to_string())
+        .collect();
 
-  let import_state = load_import_state(&conn).map_err(|error| error.to_string())?;
-  let needs_rate_limit_backfill = needs_rate_limit_sample_backfill(&conn).map_err(|error| error.to_string())?;
-  let needs_token_usage_repair_sweep =
-    data_repair_is_pending(&conn, TOKEN_USAGE_MONOTONIC_REPAIR_KEY).map_err(|error| error.to_string())?;
-  let pending_token_repair_paths =
-    load_pending_data_repair_paths(&conn, TOKEN_USAGE_MONOTONIC_REPAIR_KEY).map_err(|error| error.to_string())?;
+    let import_state = load_import_state(&conn).map_err(|error| error.to_string())?;
+    let needs_rate_limit_backfill =
+        needs_rate_limit_sample_backfill(&conn).map_err(|error| error.to_string())?;
+    let needs_token_usage_repair_sweep =
+        data_repair_is_pending(&conn, TOKEN_USAGE_MONOTONIC_REPAIR_KEY)
+            .map_err(|error| error.to_string())?;
+    let pending_token_repair_paths =
+        load_pending_data_repair_paths(&conn, TOKEN_USAGE_MONOTONIC_REPAIR_KEY)
+            .map_err(|error| error.to_string())?;
 
-  let mut changed_sessions = 0usize;
-  let mut imported_session_ids = HashSet::new();
+    let mut changed_sessions = 0usize;
+    let mut imported_session_ids = HashSet::new();
 
-  let mut changed_files = Vec::new();
-  for session_file in &session_files {
-    let source_path = session_file.path.to_string_lossy().to_string();
-    if needs_rate_limit_backfill || needs_token_usage_repair_sweep || pending_token_repair_paths.contains(&source_path)
-    {
-      changed_files.push(session_file);
-      continue;
+    let mut changed_files = Vec::new();
+    for session_file in &session_files {
+        let source_path = session_file.path.to_string_lossy().to_string();
+        if needs_rate_limit_backfill
+            || needs_token_usage_repair_sweep
+            || pending_token_repair_paths.contains(&source_path)
+        {
+            changed_files.push(session_file);
+            continue;
+        }
+        if let Some(state) = import_state.get(&source_path) {
+            let session_id_mismatch = import_state_session_id_mismatch(state, session_file);
+            if state.file_size == session_file.file_size
+                && state.file_mtime_ms == session_file.file_mtime_ms
+                && !session_id_mismatch
+            {
+                if let Some(session_id) = &state.session_id {
+                    imported_session_ids.insert(session_id.clone());
+                }
+                continue;
+            }
+        }
+
+        changed_files.push(session_file);
     }
-    if let Some(state) = import_state.get(&source_path) {
-      let session_id_mismatch = import_state_session_id_mismatch(state, session_file);
-      if state.file_size == session_file.file_size
-        && state.file_mtime_ms == session_file.file_mtime_ms
-        && !session_id_mismatch
-      {
-        if let Some(session_id) = &state.session_id {
-          imported_session_ids.insert(session_id.clone());
+
+    let mut topology_dirty = false;
+    let mut new_root_session_ids = Vec::new();
+    if !changed_files.is_empty() {
+        let titles = load_session_index(&codex_home);
+        let economics = load_model_economics(&conn).map_err(|error| error.to_string())?;
+        let existing_relations =
+            load_existing_session_relations(&conn).map_err(|error| error.to_string())?;
+
+        for session_file in changed_files {
+            let source_path = session_file.path.to_string_lossy().to_string();
+            let file_needs_token_repair =
+                needs_token_usage_repair_sweep || pending_token_repair_paths.contains(&source_path);
+            let parsed = match parse_session_file(session_file, &titles) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    log::warn!(
+                        "Skipping unreadable session file {}: {}",
+                        session_file.path.display(),
+                        error
+                    );
+                    if file_needs_token_repair {
+                        mark_data_repair_file_pending(
+                            &conn,
+                            TOKEN_USAGE_MONOTONIC_REPAIR_KEY,
+                            &source_path,
+                            &error,
+                        )
+                        .map_err(|error| error.to_string())?;
+                    }
+                    continue;
+                }
+            };
+            imported_session_ids.insert(parsed.raw_session.session_id.clone());
+
+            match classify_topology_maintenance(
+                existing_relations.get(&parsed.raw_session.session_id),
+                existing_relations
+                    .get(&parsed.raw_session.session_id)
+                    .map(|item| item.child_count)
+                    .unwrap_or_default(),
+                parsed.raw_session.parent_session_id.as_deref(),
+            ) {
+                TopologyMaintenance::None => {}
+                TopologyMaintenance::InsertRootLink => {
+                    new_root_session_ids.push(parsed.raw_session.session_id.clone());
+                }
+                TopologyMaintenance::RecomputeAll => {
+                    topology_dirty = true;
+                }
+            }
+
+            persist_session(&mut conn, session_file, &parsed, &economics)
+                .map_err(|error| error.to_string())?;
+            if file_needs_token_repair {
+                clear_pending_data_repair_file(
+                    &conn,
+                    TOKEN_USAGE_MONOTONIC_REPAIR_KEY,
+                    &source_path,
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            changed_sessions += 1;
         }
-        continue;
-      }
     }
 
-    changed_files.push(session_file);
-  }
-
-  let mut topology_dirty = false;
-  let mut new_root_session_ids = Vec::new();
-  if !changed_files.is_empty() {
-    let titles = load_session_index(&codex_home);
-    let catalog = load_catalog_map(&conn).map_err(|error| error.to_string())?;
-    let existing_relations = load_existing_session_relations(&conn).map_err(|error| error.to_string())?;
-
-    for session_file in changed_files {
-      let source_path = session_file.path.to_string_lossy().to_string();
-      let file_needs_token_repair =
-        needs_token_usage_repair_sweep || pending_token_repair_paths.contains(&source_path);
-      let parsed = match parse_session_file(session_file, &titles) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-          log::warn!(
-            "Skipping unreadable session file {}: {}",
-            session_file.path.display(),
-            error
-          );
-          if file_needs_token_repair {
-            mark_data_repair_file_pending(&conn, TOKEN_USAGE_MONOTONIC_REPAIR_KEY, &source_path, &error)
-              .map_err(|error| error.to_string())?;
-          }
-          continue;
-        }
-      };
-      imported_session_ids.insert(parsed.raw_session.session_id.clone());
-
-      match classify_topology_maintenance(
-        existing_relations.get(&parsed.raw_session.session_id),
-        existing_relations.get(&parsed.raw_session.session_id).map(|item| item.child_count).unwrap_or_default(),
-        parsed.raw_session.parent_session_id.as_deref(),
-      ) {
-        TopologyMaintenance::None => {}
-        TopologyMaintenance::InsertRootLink => {
-          new_root_session_ids.push(parsed.raw_session.session_id.clone());
-        }
-        TopologyMaintenance::RecomputeAll => {
-          topology_dirty = true;
-        }
-      }
-
-      persist_session(&mut conn, session_file, &parsed, &catalog).map_err(|error| error.to_string())?;
-      if file_needs_token_repair {
-        clear_pending_data_repair_file(&conn, TOKEN_USAGE_MONOTONIC_REPAIR_KEY, &source_path)
-          .map_err(|error| error.to_string())?;
-      }
-      changed_sessions += 1;
+    mark_missing_sources(&conn, &present_paths).map_err(|error| error.to_string())?;
+    prune_import_state(&conn, &present_paths).map_err(|error| error.to_string())?;
+    if topology_dirty {
+        recompute_conversation_links(&conn).map_err(|error| error.to_string())?;
+    } else if !new_root_session_ids.is_empty() {
+        upsert_root_conversation_links(&conn, &new_root_session_ids)
+            .map_err(|error| error.to_string())?;
     }
-  }
 
-  mark_missing_sources(&conn, &present_paths).map_err(|error| error.to_string())?;
-  prune_import_state(&conn, &present_paths).map_err(|error| error.to_string())?;
-  if topology_dirty {
-    recompute_conversation_links(&conn).map_err(|error| error.to_string())?;
-  } else if !new_root_session_ids.is_empty() {
-    upsert_root_conversation_links(&conn, &new_root_session_ids).map_err(|error| error.to_string())?;
-  }
+    let missing_sessions = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE source_state = 'missing'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|error| error.to_string())? as usize;
 
-  let missing_sessions = conn
-    .query_row(
-      "SELECT COUNT(*) FROM sessions WHERE source_state = 'missing'",
-      [],
-      |row| row.get::<_, i64>(0),
-    )
-    .map_err(|error| error.to_string())? as usize;
+    let completed_at = now_utc_string();
+    if needs_token_usage_repair_sweep {
+        mark_data_repair_complete(&conn, TOKEN_USAGE_MONOTONIC_REPAIR_KEY, &completed_at)
+            .map_err(|error| error.to_string())?;
+    }
+    set_last_scan_completed(&conn, &completed_at).map_err(|error| error.to_string())?;
 
-  let completed_at = now_utc_string();
-  if needs_token_usage_repair_sweep {
-    mark_data_repair_complete(&conn, TOKEN_USAGE_MONOTONIC_REPAIR_KEY, &completed_at)
-      .map_err(|error| error.to_string())?;
-  }
-  set_last_scan_completed(&conn, &completed_at).map_err(|error| error.to_string())?;
-
-  Ok(ScanResult {
-    codex_home: codex_home.to_string_lossy().to_string(),
-    scanned_files: session_files.len(),
-    imported_sessions: imported_session_ids.len(),
-    updated_sessions: changed_sessions,
-    missing_sessions,
-    last_completed_at: completed_at,
-  })
+    Ok(ScanResult {
+        codex_home: codex_home.to_string_lossy().to_string(),
+        scanned_files: session_files.len(),
+        imported_sessions: imported_session_ids.len(),
+        updated_sessions: changed_sessions,
+        missing_sessions,
+        last_completed_at: completed_at,
+    })
 }
 
 fn import_state_session_id_mismatch(state: &ImportState, session_file: &SessionFile) -> bool {
-  let Some(expected_session_id) = fallback_session_id_from_filename(&session_file.path) else {
-    return false;
-  };
-  state
-    .session_id
-    .as_deref()
-    .map(|session_id| session_id != expected_session_id)
-    .unwrap_or(false)
+    let Some(expected_session_id) = fallback_session_id_from_filename(&session_file.path) else {
+        return false;
+    };
+    state
+        .session_id
+        .as_deref()
+        .map(|session_id| session_id != expected_session_id)
+        .unwrap_or(false)
 }
 
 pub fn recalculate_session_values(conn: &Connection, session_id: &str) -> rusqlite::Result<()> {
-  let catalog = load_catalog_map(conn)?;
+    let economics = load_model_economics(conn)?;
 
-  let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(
     "
     SELECT id, model_id, input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens, total_tokens
     FROM usage_events
@@ -219,444 +239,225 @@ pub fn recalculate_session_values(conn: &Connection, session_id: &str) -> rusqli
     ",
   )?;
 
-  let events = stmt.query_map(params![session_id], |row| {
-    Ok((
-      row.get::<_, i64>(0)?,
-      row.get::<_, String>(1)?,
-      TokenUsage {
-        input_tokens: row.get(2)?,
-        cached_input_tokens: row.get(3)?,
-        output_tokens: row.get(4)?,
-        reasoning_output_tokens: row.get(5)?,
-        total_tokens: row.get(6)?,
-      },
-    ))
-  })?;
+    let events = stmt.query_map(params![session_id], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            TokenUsage {
+                input_tokens: row.get(2)?,
+                cached_input_tokens: row.get(3)?,
+                output_tokens: row.get(4)?,
+                reasoning_output_tokens: row.get(5)?,
+                total_tokens: row.get(6)?,
+            },
+        ))
+    })?;
 
-  for item in events {
-    let (id, model_id, usage) = item?;
-    let value_usd = calculate_value_usd(&usage, resolve_pricing(&catalog, &model_id).as_ref());
-    conn.execute(
-      "
+    for item in events {
+        let (id, model_id, usage) = item?;
+        let value_usd = economics.value_usd(&model_id, &usage);
+        conn.execute(
+            "
       UPDATE usage_events
       SET value_usd = ?1, fast_mode_auto = 0, fast_mode_effective = 0
       WHERE id = ?2
       ",
-      params![value_usd, id],
-    )?;
-  }
+            params![value_usd, id],
+        )?;
+    }
 
-  Ok(())
+    Ok(())
 }
 
 fn classify_topology_maintenance(
-  existing_relation: Option<&ExistingSessionRelation>,
-  existing_child_count: usize,
-  parent_session_id: Option<&str>,
+    existing_relation: Option<&ExistingSessionRelation>,
+    existing_child_count: usize,
+    parent_session_id: Option<&str>,
 ) -> TopologyMaintenance {
-  match (existing_relation.filter(|item| item.exists), parent_session_id) {
-    (Some(existing_relation), next_parent_session_id) => {
-      if existing_relation.parent_session_id.as_deref() == next_parent_session_id {
-        TopologyMaintenance::None
-      } else {
-        TopologyMaintenance::RecomputeAll
-      }
+    match (
+        existing_relation.filter(|item| item.exists),
+        parent_session_id,
+    ) {
+        (Some(existing_relation), next_parent_session_id) => {
+            if existing_relation.parent_session_id.as_deref() == next_parent_session_id {
+                TopologyMaintenance::None
+            } else {
+                TopologyMaintenance::RecomputeAll
+            }
+        }
+        (None, Some(_)) => TopologyMaintenance::RecomputeAll,
+        (None, None) => {
+            if existing_child_count > 0 {
+                TopologyMaintenance::RecomputeAll
+            } else {
+                TopologyMaintenance::InsertRootLink
+            }
+        }
     }
-    (None, Some(_)) => TopologyMaintenance::RecomputeAll,
-    (None, None) => {
-      if existing_child_count > 0 {
-        TopologyMaintenance::RecomputeAll
-      } else {
-        TopologyMaintenance::InsertRootLink
-      }
-    }
-  }
 }
 
 pub fn recalculate_all_session_values(conn: &Connection) -> rusqlite::Result<()> {
-  let mut stmt = conn.prepare("SELECT session_id FROM sessions ORDER BY session_id")?;
-  let session_ids = stmt
-    .query_map([], |row| row.get::<_, String>(0))?
-    .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut stmt = conn.prepare("SELECT session_id FROM sessions ORDER BY session_id")?;
+    let session_ids = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
 
-  for session_id in session_ids {
-    recalculate_session_values(conn, &session_id)?;
-  }
+    for session_id in session_ids {
+        recalculate_session_values(conn, &session_id)?;
+    }
 
-  Ok(())
+    Ok(())
 }
 
-fn resolve_codex_home(conn: &Connection, override_value: Option<String>) -> Result<PathBuf, String> {
-  if let Some(path) = override_value {
-    return Ok(PathBuf::from(path));
-  }
-
-  if let Ok(settings) = get_sync_settings(conn) {
-    if let Some(path) = settings.codex_home {
-      if !path.trim().is_empty() {
+fn resolve_codex_home(
+    conn: &Connection,
+    override_value: Option<String>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = override_value {
         return Ok(PathBuf::from(path));
-      }
     }
-  }
 
-  if let Ok(path) = std::env::var("CODEX_HOME") {
-    if !path.trim().is_empty() {
-      return Ok(PathBuf::from(path));
+    if let Ok(settings) = get_sync_settings(conn) {
+        if let Some(path) = settings.codex_home {
+            if !path.trim().is_empty() {
+                return Ok(PathBuf::from(path));
+            }
+        }
     }
-  }
 
-  let Some(home_dir) = dirs::home_dir() else {
-    return Err("Unable to resolve home directory for CODEX_HOME fallback.".to_string());
-  };
+    if let Ok(path) = std::env::var("CODEX_HOME") {
+        if !path.trim().is_empty() {
+            return Ok(PathBuf::from(path));
+        }
+    }
 
-  Ok(home_dir.join(".codex"))
+    let Some(home_dir) = dirs::home_dir() else {
+        return Err("Unable to resolve home directory for CODEX_HOME fallback.".to_string());
+    };
+
+    Ok(home_dir.join(".codex"))
 }
 
 fn load_session_index(codex_home: &Path) -> HashMap<String, String> {
-  let mut titles = HashMap::new();
-  let path = codex_home.join("session_index.jsonl");
-  let Ok(file) = File::open(path) else {
-    return titles;
-  };
+    let mut titles = HashMap::new();
+    let path = codex_home.join("session_index.jsonl");
+    let Ok(file) = File::open(path) else {
+        return titles;
+    };
 
-  for line in BufReader::new(file).lines().map_while(Result::ok) {
-    let Ok(value) = serde_json::from_str::<Value>(&line) else {
-      continue;
-    };
-    let Some(id) = value.get("id").and_then(Value::as_str) else {
-      continue;
-    };
-    let title = value
-      .get("thread_name")
-      .and_then(Value::as_str)
-      .unwrap_or("")
-      .trim()
-      .to_string();
-    if !title.is_empty() {
-      titles.insert(id.to_string(), title);
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(id) = value.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let title = value
+            .get("thread_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !title.is_empty() {
+            titles.insert(id.to_string(), title);
+        }
     }
-  }
 
-  titles
+    titles
 }
 
 fn collect_session_files(codex_home: &Path) -> Vec<SessionFile> {
-  let mut files = Vec::new();
-  for (folder_name, bucket) in [("sessions", "active"), ("archived_sessions", "archived")] {
-    let base = codex_home.join(folder_name);
-    if !base.exists() {
-      continue;
-    }
-    for entry in WalkDir::new(base).into_iter().filter_map(Result::ok) {
-      if !entry.file_type().is_file() {
-        continue;
-      }
-      if entry.path().extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-        continue;
-      }
-      let Ok(metadata) = entry.metadata() else {
-        continue;
-      };
-      let file_size = metadata.len() as i64;
-      let file_mtime_ms = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or_default();
+    let mut files = Vec::new();
+    for (folder_name, bucket) in [("sessions", "active"), ("archived_sessions", "archived")] {
+        let base = codex_home.join(folder_name);
+        if !base.exists() {
+            continue;
+        }
+        for entry in WalkDir::new(base).into_iter().filter_map(Result::ok) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if entry.path().extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let file_size = metadata.len() as i64;
+            let file_mtime_ms = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis() as i64)
+                .unwrap_or_default();
 
-      files.push(SessionFile {
-        path: entry.path().to_path_buf(),
-        bucket: bucket.to_string(),
-        file_size,
-        file_mtime_ms,
-      });
+            files.push(SessionFile {
+                path: entry.path().to_path_buf(),
+                bucket: bucket.to_string(),
+                file_size,
+                file_mtime_ms,
+            });
+        }
     }
-  }
-  files.sort_by(|left, right| left.path.cmp(&right.path));
-  files
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    files
 }
 
 fn parse_session_file(
-  session_file: &SessionFile,
-  titles: &HashMap<String, String>,
+    session_file: &SessionFile,
+    titles: &HashMap<String, String>,
 ) -> Result<ParsedSession, String> {
-  parse_session_file_once(session_file, titles).map_err(|error| match error {
-    SessionParseError::Fatal(message) => message,
-  })
+    parse_session_file_once(session_file, titles).map_err(|error| match error {
+        SessionParseError::Fatal(message) => message,
+    })
 }
 
 fn parse_session_file_once(
-  session_file: &SessionFile,
-  titles: &HashMap<String, String>,
+    session_file: &SessionFile,
+    titles: &HashMap<String, String>,
 ) -> Result<ParsedSession, SessionParseError> {
-  let file = File::open(&session_file.path)
-    .map_err(|error| SessionParseError::Fatal(format!("Failed to open {}: {error}", session_file.path.display())))?;
-  let expected_session_id = fallback_session_id_from_filename(&session_file.path);
+    let replay = replay_codex_session_source(&CodexSessionSource::new(
+        session_file.path.clone(),
+        session_file.bucket.clone(),
+    ))
+    .map_err(SessionParseError::Fatal)?;
+    let title = titles.get(&replay.session_id).cloned();
 
-  let mut session_id = String::new();
-  let mut parent_session_id: Option<String> = None;
-  let mut started_at: Option<String> = None;
-  let mut updated_at: Option<String> = None;
-  let mut current_model: Option<String> = None;
-  let mut agent_nickname: Option<String> = None;
-  let mut agent_role: Option<String> = None;
-  let mut explicit_fast_mode: Option<bool> = None;
-  let mut latest_plan_type: Option<String> = None;
-  let mut snapshots = Vec::new();
-  let mut rate_limit_samples = Vec::new();
-  let mut seen_models = HashSet::new();
-  let mut first_session_meta: Option<SessionMetaCandidate> = None;
-  let mut matching_session_meta: Option<SessionMetaCandidate> = None;
-
-  for line in BufReader::new(file).lines().map_while(Result::ok) {
-    if line.contains("\"fast_mode\":true") || line.contains("\"quick_mode\":true") {
-      explicit_fast_mode = Some(true);
-    }
-    if line.contains("\"fast_mode\":false") || line.contains("\"quick_mode\":false") {
-      explicit_fast_mode = Some(false);
-    }
-
-    let Ok(value) = serde_json::from_str::<Value>(&line) else {
-      continue;
-    };
-
-    if session_id.is_empty() {
-      if let Some(id) = value.get("id").and_then(Value::as_str) {
-        session_id = id.to_string();
-      }
-    }
-
-    let timestamp = value
-      .get("timestamp")
-      .and_then(Value::as_str)
-      .map(ToString::to_string);
-
-    if started_at.is_none() {
-      started_at = timestamp.clone();
-    }
-    if timestamp.is_some() {
-      updated_at = timestamp.clone();
-    }
-
-    match value.get("type").and_then(Value::as_str).unwrap_or_default() {
-      "session_meta" => {
-        let payload = value.get("payload").unwrap_or(&Value::Null);
-        let parent = payload
-          .get("forked_from_id")
-          .and_then(Value::as_str)
-          .map(ToString::to_string)
-          .or_else(|| {
-            payload
-              .get("source")
-              .and_then(|source| source.get("subagent"))
-              .and_then(|subagent| subagent.get("thread_spawn"))
-              .and_then(|thread_spawn| thread_spawn.get("parent_thread_id"))
-              .and_then(Value::as_str)
-              .map(ToString::to_string)
-          });
-
-        let nickname = payload
-          .get("agent_nickname")
-          .and_then(Value::as_str)
-          .map(ToString::to_string)
-          .or_else(|| {
-            payload
-              .get("source")
-              .and_then(|source| source.get("subagent"))
-              .and_then(|subagent| subagent.get("thread_spawn"))
-              .and_then(|thread_spawn| thread_spawn.get("agent_nickname"))
-              .and_then(Value::as_str)
-              .map(ToString::to_string)
-          });
-
-        let role = payload
-          .get("agent_role")
-          .and_then(Value::as_str)
-          .map(ToString::to_string)
-          .or_else(|| {
-            payload
-              .get("source")
-              .and_then(|source| source.get("subagent"))
-              .and_then(|subagent| subagent.get("thread_spawn"))
-              .and_then(|thread_spawn| thread_spawn.get("agent_role"))
-              .and_then(Value::as_str)
-              .map(ToString::to_string)
-          });
-
-        if let Some(id) = payload.get("id").and_then(Value::as_str) {
-          let candidate = SessionMetaCandidate {
-            session_id: id.to_string(),
-            parent_session_id: parent,
-            agent_nickname: nickname,
-            agent_role: role,
-          };
-
-          if first_session_meta.is_none() {
-            first_session_meta = Some(candidate.clone());
-          }
-
-          if expected_session_id.as_deref() == Some(id) {
-            matching_session_meta = Some(candidate);
-          }
-        }
-      }
-      "turn_context" => {
-        if let Some(model) = value
-          .get("payload")
-          .and_then(|payload| payload.get("model"))
-          .and_then(Value::as_str)
-        {
-          let model = normalize_model_id(model);
-          seen_models.insert(model.clone());
-          current_model = Some(model);
-        }
-      }
-      "event_msg" => {
-        let payload = value.get("payload").unwrap_or(&Value::Null);
-        if payload.get("type").and_then(Value::as_str) != Some("token_count") {
-          continue;
-        }
-
-        let info = payload.get("info").unwrap_or(&Value::Null);
-        let total_usage = info.get("total_token_usage").unwrap_or(&Value::Null);
-        if total_usage.is_null() {
-          continue;
-        }
-
-        let usage = TokenUsage {
-          input_tokens: read_i64(total_usage, "input_tokens"),
-          cached_input_tokens: read_i64(total_usage, "cached_input_tokens"),
-          output_tokens: read_i64(total_usage, "output_tokens"),
-          reasoning_output_tokens: read_i64(total_usage, "reasoning_output_tokens"),
-          total_tokens: read_total_tokens(total_usage),
-        };
-
-        let plan_type = payload
-          .get("rate_limits")
-          .and_then(|rate_limits| rate_limits.get("plan_type"))
-          .and_then(Value::as_str)
-          .map(ToString::to_string);
-        if plan_type.is_some() {
-          latest_plan_type = plan_type.clone();
-        }
-
-        let limit_id = nested_str(payload, &["rate_limits", "limit_id"])
-          .or_else(|| nested_str(payload, &["rate_limits", "primary", "limit_id"]));
-        let limit_name = nested_str(payload, &["rate_limits", "limit_name"])
-          .or_else(|| nested_str(payload, &["rate_limits", "primary", "limit_name"]));
-        let sample_timestamp = timestamp.unwrap_or_else(now_utc_string);
-        rate_limit_samples.extend(extract_rate_limit_samples(&sample_timestamp, payload));
-
-        let model_id = current_model.clone().unwrap_or_else(|| "unknown".to_string());
-        seen_models.insert(model_id.clone());
-
-        snapshots.push(UsageSnapshot {
-          timestamp: sample_timestamp,
-          model_id,
-          usage,
-          plan_type,
-          limit_id,
-          limit_name,
-          explicit_fast_mode,
-        });
-      }
-      _ => {}
-    }
-  }
-
-  if let Some(candidate) = matching_session_meta.or(first_session_meta) {
-    session_id = candidate.session_id;
-    parent_session_id = candidate.parent_session_id.or(parent_session_id);
-    agent_nickname = candidate.agent_nickname.or(agent_nickname);
-    agent_role = candidate.agent_role.or(agent_role);
-  }
-
-  if session_id.is_empty() {
-    if let Some(fallback) = fallback_session_id_from_filename(&session_file.path) {
-      session_id = fallback;
-    }
-  }
-
-  if session_id.is_empty() {
-    return Err(SessionParseError::Fatal(format!(
-      "Could not determine session id for {}",
-      session_file.path.display()
-    )));
-  }
-
-  let title = titles.get(&session_id).cloned();
-  let last_model_id = current_model.clone();
-  let mut rate_limit_samples = rate_limit_samples;
-  for sample in &mut rate_limit_samples {
-    sample.source_session_id = Some(session_id.clone());
-  }
-
-  Ok(ParsedSession {
-    raw_session: RawSession {
-      session_id: session_id.clone(),
-      parent_session_id,
-      root_session_id: session_id,
-      title,
-      source_state: session_file.bucket.clone(),
-      source_path: Some(session_file.path.to_string_lossy().to_string()),
-      started_at,
-      updated_at,
-      model_ids: seen_models.into_iter().collect(),
-      contains_subagents: false,
-      agent_nickname,
-      agent_role,
-    },
-    snapshots,
-    rate_limit_samples,
-    explicit_fast_mode,
-    latest_plan_type,
-    last_model_id: last_model_id.or_else(|| Some("unknown".to_string())),
-  })
-}
-
-fn fallback_session_id_from_filename(path: &Path) -> Option<String> {
-  let stem = path.file_stem()?.to_str()?;
-  let parts = stem.split('-').collect::<Vec<_>>();
-  if parts.len() < 5 {
-    return None;
-  }
-
-  let candidate = parts[parts.len().saturating_sub(5)..].join("-");
-  if looks_like_session_id(&candidate) {
-    Some(candidate)
-  } else {
-    None
-  }
-}
-
-fn looks_like_session_id(value: &str) -> bool {
-  let segments = value.split('-').collect::<Vec<_>>();
-  if segments.len() != 5 {
-    return false;
-  }
-
-  let expected_lengths = [8usize, 4, 4, 4, 12];
-  segments
-    .iter()
-    .zip(expected_lengths.iter())
-    .all(|(segment, expected_len)| {
-      segment.len() == *expected_len && segment.chars().all(|character| character.is_ascii_hexdigit())
+    Ok(ParsedSession {
+        raw_session: RawSession {
+            session_id: replay.session_id.clone(),
+            parent_session_id: replay.parent_session_id,
+            root_session_id: replay.session_id,
+            title,
+            source_state: replay.source_state,
+            source_path: Some(session_file.path.to_string_lossy().to_string()),
+            started_at: replay.started_at,
+            updated_at: replay.updated_at,
+            model_ids: replay.model_ids,
+            contains_subagents: false,
+            agent_nickname: replay.agent_nickname,
+            agent_role: replay.agent_role,
+        },
+        usage_deltas: replay.usage_deltas,
+        rate_limit_samples: replay.rate_limit_samples,
+        explicit_fast_mode: replay.explicit_fast_mode,
+        latest_plan_type: replay.latest_plan_type,
+        last_model_id: replay.last_model_id,
     })
 }
 
 fn persist_session(
-  conn: &mut Connection,
-  session_file: &SessionFile,
-  parsed: &ParsedSession,
-  catalog: &HashMap<String, crate::models::PricingCatalogEntry>,
+    conn: &mut Connection,
+    session_file: &SessionFile,
+    parsed: &ParsedSession,
+    economics: &ModelEconomics,
 ) -> rusqlite::Result<()> {
-  let tx = conn.transaction()?;
-  let created_at = now_utc_string();
-  let imported_at = created_at.clone();
-  let fast_mode_default = false;
+    let tx = conn.transaction()?;
+    let created_at = now_utc_string();
+    let imported_at = created_at.clone();
+    let fast_mode_default = false;
 
-  tx.execute(
+    tx.execute(
     "
     INSERT INTO sessions (
       session_id, root_session_id, parent_session_id, title, source_state, source_path,
@@ -702,62 +503,45 @@ fn persist_session(
     ],
   )?;
 
-  tx.execute(
-    "DELETE FROM usage_events WHERE session_id = ?1",
-    params![parsed.raw_session.session_id],
-  )?;
-  replace_session_rate_limit_samples(&tx, &parsed.raw_session.session_id, &parsed.rate_limit_samples)?;
-
-  let mut previous_usage: Option<TokenUsage> = None;
-
-  for snapshot in &parsed.snapshots {
-    if previous_usage.as_ref() == Some(&snapshot.usage) {
-      continue;
-    }
-
-    let delta = if let Some(previous) = previous_usage.as_ref() {
-      if snapshot.usage.total_tokens <= previous.total_tokens {
-        continue;
-      }
-      diff_usage(previous, &snapshot.usage)
-    } else {
-      snapshot.usage.clone()
-    };
-
-    previous_usage = Some(snapshot.usage.clone());
-
-    if is_zero_delta(&delta) {
-      continue;
-    }
-
-    let resolved_pricing = resolve_pricing(catalog, &snapshot.model_id);
-    let value_usd = calculate_value_usd(&delta, resolved_pricing.as_ref());
-
     tx.execute(
-      "
+        "DELETE FROM usage_events WHERE session_id = ?1",
+        params![parsed.raw_session.session_id],
+    )?;
+    replace_session_rate_limit_samples(
+        &tx,
+        &parsed.raw_session.session_id,
+        &parsed.rate_limit_samples,
+    )?;
+
+    for delta in &parsed.usage_deltas {
+        let usage = &delta.usage;
+        let value_usd = economics.value_usd(&delta.model_id, usage);
+
+        tx.execute(
+            "
       INSERT INTO usage_events (
         session_id, timestamp, model_id, input_tokens, cached_input_tokens, output_tokens,
         reasoning_output_tokens, total_tokens, value_usd, fast_mode_auto, fast_mode_effective
       )
       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
       ",
-      params![
-        parsed.raw_session.session_id,
-        snapshot.timestamp,
-        normalize_model_id(&snapshot.model_id),
-        delta.input_tokens,
-        delta.cached_input_tokens,
-        delta.output_tokens,
-        delta.reasoning_output_tokens,
-        delta.total_tokens,
-        value_usd,
-        0,
-        0,
-      ],
-    )?;
-  }
+            params![
+                parsed.raw_session.session_id,
+                delta.timestamp,
+                normalize_model_id(&delta.model_id),
+                usage.input_tokens,
+                usage.cached_input_tokens,
+                usage.output_tokens,
+                usage.reasoning_output_tokens,
+                usage.total_tokens,
+                value_usd,
+                0,
+                0,
+            ],
+        )?;
+    }
 
-  tx.execute(
+    tx.execute(
     "
     INSERT INTO import_state (source_path, session_id, source_bucket, file_size, file_mtime_ms, last_imported_at)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -778,255 +562,168 @@ fn persist_session(
     ],
   )?;
 
-  tx.execute(
-    "
+    tx.execute(
+        "
     DELETE FROM import_state
     WHERE session_id = ?1 AND source_path <> ?2
     ",
-    params![
-      parsed.raw_session.session_id,
-      session_file.path.to_string_lossy().to_string(),
-    ],
-  )?;
+        params![
+            parsed.raw_session.session_id,
+            session_file.path.to_string_lossy().to_string(),
+        ],
+    )?;
 
-  tx.commit()
-}
-
-fn diff_usage(previous: &TokenUsage, current: &TokenUsage) -> TokenUsage {
-  if current.total_tokens <= previous.total_tokens {
-    return TokenUsage::default();
-  }
-
-  TokenUsage {
-    input_tokens: non_negative_delta(current.input_tokens, previous.input_tokens),
-    cached_input_tokens: non_negative_delta(current.cached_input_tokens, previous.cached_input_tokens),
-    output_tokens: non_negative_delta(current.output_tokens, previous.output_tokens),
-    reasoning_output_tokens: non_negative_delta(current.reasoning_output_tokens, previous.reasoning_output_tokens),
-    total_tokens: current.total_tokens - previous.total_tokens,
-  }
-}
-
-fn non_negative_delta(current: i64, previous: i64) -> i64 {
-  current.saturating_sub(previous).max(0)
-}
-
-fn is_zero_delta(delta: &TokenUsage) -> bool {
-  delta.total_tokens == 0
-    && delta.input_tokens == 0
-    && delta.cached_input_tokens == 0
-    && delta.output_tokens == 0
-    && delta.reasoning_output_tokens == 0
-}
-
-fn extract_rate_limit_samples(timestamp: &str, payload: &Value) -> Vec<RateLimitSampleRecord> {
-  let Some(rate_limits) = payload.get("rate_limits") else {
-    return Vec::new();
-  };
-  if rate_limits.is_null() {
-    return Vec::new();
-  }
-
-  let limit_id = nested_str(rate_limits, &["limit_id"]);
-  let limit_name = nested_str(rate_limits, &["limit_name"]);
-  let plan_type = rate_limits
-    .get("plan_type")
-    .and_then(Value::as_str)
-    .map(ToString::to_string);
-
-  let mut samples = Vec::new();
-  for (bucket, window_key) in [("five_hour", "primary"), ("seven_day", "secondary")] {
-    let Some(rate_window) = rate_limits.get(window_key) else {
-      continue;
-    };
-    let Some(used_percent) = read_percent(rate_window, "used_percent") else {
-      continue;
-    };
-    let Some(window_duration_mins) = rate_window
-      .get("window_duration_mins")
-      .and_then(Value::as_i64)
-      .or_else(|| rate_window.get("window_minutes").and_then(Value::as_i64))
-    else {
-      continue;
-    };
-    let Some(resets_at_seconds) = rate_window.get("resets_at").and_then(Value::as_i64) else {
-      continue;
-    };
-    let Some(resets_at) = unix_seconds_to_rfc3339_local(resets_at_seconds) else {
-      continue;
-    };
-    let Some(window_start) = unix_seconds_to_rfc3339_local(resets_at_seconds - window_duration_mins * 60) else {
-      continue;
-    };
-
-    samples.push(RateLimitSampleRecord {
-      source_kind: "session".to_string(),
-      source_session_id: None,
-      bucket: bucket.to_string(),
-      sample_timestamp: timestamp.to_string(),
-      limit_id: limit_id
-        .clone()
-        .or_else(|| nested_str(rate_window, &["limit_id"])),
-      limit_name: limit_name
-        .clone()
-        .or_else(|| nested_str(rate_window, &["limit_name"])),
-      plan_type: plan_type.clone(),
-      window_start,
-      resets_at,
-      used_percent: used_percent.clamp(0, 100),
-      remaining_percent: (100 - used_percent).clamp(0, 100),
-    });
-  }
-
-  samples
-}
-
-fn unix_seconds_to_rfc3339_local(value: i64) -> Option<String> {
-  match Local.timestamp_opt(value, 0) {
-    LocalResult::Single(timestamp) => Some(normalize_local_timestamp(timestamp).to_rfc3339()),
-    LocalResult::Ambiguous(timestamp, _) => Some(normalize_local_timestamp(timestamp).to_rfc3339()),
-    LocalResult::None => None,
-  }
-}
-
-fn normalize_local_timestamp(timestamp: chrono::DateTime<Local>) -> chrono::DateTime<Local> {
-  timestamp
-    .with_second(0)
-    .and_then(|value| value.with_nanosecond(0))
-    .unwrap_or(timestamp)
+    tx.commit()
 }
 
 fn load_import_state(conn: &Connection) -> rusqlite::Result<HashMap<String, ImportState>> {
-  let mut stmt = conn.prepare(
-    "
+    let mut stmt = conn.prepare(
+        "
     SELECT source_path, session_id, file_size, file_mtime_ms
     FROM import_state
     ",
-  )?;
+    )?;
 
-  let rows = stmt.query_map([], |row| {
-    Ok(ImportState {
-      source_path: row.get(0)?,
-      session_id: row.get(1)?,
-      file_size: row.get(2)?,
-      file_mtime_ms: row.get(3)?,
-    })
-  })?;
+    let rows = stmt.query_map([], |row| {
+        Ok(ImportState {
+            source_path: row.get(0)?,
+            session_id: row.get(1)?,
+            file_size: row.get(2)?,
+            file_mtime_ms: row.get(3)?,
+        })
+    })?;
 
-  let mut result = HashMap::new();
-  for row in rows {
-    let state = row?;
-    result.insert(state.source_path.clone(), state);
-  }
-  Ok(result)
+    let mut result = HashMap::new();
+    for row in rows {
+        let state = row?;
+        result.insert(state.source_path.clone(), state);
+    }
+    Ok(result)
 }
 
 fn needs_rate_limit_sample_backfill(conn: &Connection) -> rusqlite::Result<bool> {
-  let count = conn.query_row(
-    "
+    let count = conn.query_row(
+        "
     SELECT COUNT(*)
     FROM rate_limit_samples
     WHERE source_kind = 'session'
     ",
-    [],
-    |row| row.get::<_, i64>(0),
-  )?;
-  Ok(count == 0)
+        [],
+        |row| row.get::<_, i64>(0),
+    )?;
+    Ok(count == 0)
 }
 
 fn data_repair_is_pending(conn: &Connection, repair_key: &str) -> rusqlite::Result<bool> {
-  let completed = conn
-    .query_row(
-      "SELECT 1 FROM data_repairs WHERE repair_key = ?1",
-      params![repair_key],
-      |row| row.get::<_, i64>(0),
-    )
-    .optional()?;
-  Ok(completed.is_none())
+    let completed = conn
+        .query_row(
+            "SELECT 1 FROM data_repairs WHERE repair_key = ?1",
+            params![repair_key],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    Ok(completed.is_none())
 }
 
-fn mark_data_repair_complete(conn: &Connection, repair_key: &str, completed_at: &str) -> rusqlite::Result<()> {
-  conn.execute(
-    "
+fn mark_data_repair_complete(
+    conn: &Connection,
+    repair_key: &str,
+    completed_at: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "
     INSERT INTO data_repairs (repair_key, completed_at)
     VALUES (?1, ?2)
     ON CONFLICT(repair_key) DO UPDATE SET completed_at = excluded.completed_at
     ",
-    params![repair_key, completed_at],
-  )?;
-  Ok(())
+        params![repair_key, completed_at],
+    )?;
+    Ok(())
 }
 
-fn load_pending_data_repair_paths(conn: &Connection, repair_key: &str) -> rusqlite::Result<HashSet<String>> {
-  let mut stmt = conn.prepare(
-    "
+fn load_pending_data_repair_paths(
+    conn: &Connection,
+    repair_key: &str,
+) -> rusqlite::Result<HashSet<String>> {
+    let mut stmt = conn.prepare(
+        "
     SELECT source_path
     FROM data_repair_pending_files
     WHERE repair_key = ?1
     ",
-  )?;
-  let rows = stmt.query_map(params![repair_key], |row| row.get::<_, String>(0))?;
+    )?;
+    let rows = stmt.query_map(params![repair_key], |row| row.get::<_, String>(0))?;
 
-  let mut paths = HashSet::new();
-  for row in rows {
-    paths.insert(row?);
-  }
-  Ok(paths)
+    let mut paths = HashSet::new();
+    for row in rows {
+        paths.insert(row?);
+    }
+    Ok(paths)
 }
 
 fn mark_data_repair_file_pending(
-  conn: &Connection,
-  repair_key: &str,
-  source_path: &str,
-  last_error: &str,
+    conn: &Connection,
+    repair_key: &str,
+    source_path: &str,
+    last_error: &str,
 ) -> rusqlite::Result<()> {
-  conn.execute(
-    "
+    conn.execute(
+        "
     INSERT INTO data_repair_pending_files (repair_key, source_path, last_error, updated_at)
     VALUES (?1, ?2, ?3, ?4)
     ON CONFLICT(repair_key, source_path) DO UPDATE SET
       last_error = excluded.last_error,
       updated_at = excluded.updated_at
     ",
-    params![repair_key, source_path, last_error, now_utc_string()],
-  )?;
-  Ok(())
+        params![repair_key, source_path, last_error, now_utc_string()],
+    )?;
+    Ok(())
 }
 
-fn clear_pending_data_repair_file(conn: &Connection, repair_key: &str, source_path: &str) -> rusqlite::Result<()> {
-  conn.execute(
-    "
+fn clear_pending_data_repair_file(
+    conn: &Connection,
+    repair_key: &str,
+    source_path: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "
     DELETE FROM data_repair_pending_files
     WHERE repair_key = ?1 AND source_path = ?2
     ",
-    params![repair_key, source_path],
-  )?;
-  Ok(())
+        params![repair_key, source_path],
+    )?;
+    Ok(())
 }
 
-fn load_existing_session_relations(conn: &Connection) -> rusqlite::Result<HashMap<String, ExistingSessionRelation>> {
-  let mut stmt = conn.prepare("SELECT session_id, parent_session_id FROM sessions")?;
-  let rows = stmt.query_map([], |row| {
-    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-  })?;
+fn load_existing_session_relations(
+    conn: &Connection,
+) -> rusqlite::Result<HashMap<String, ExistingSessionRelation>> {
+    let mut stmt = conn.prepare("SELECT session_id, parent_session_id FROM sessions")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
 
-  let mut relations: HashMap<String, ExistingSessionRelation> = HashMap::new();
-  for row in rows {
-    let (session_id, parent_session_id) = row?;
-    let relation = relations.entry(session_id.clone()).or_default();
-    relation.exists = true;
-    relation.parent_session_id = parent_session_id.clone();
-    if let Some(parent_session_id) = parent_session_id {
-      relations.entry(parent_session_id).or_default().child_count += 1;
+    let mut relations: HashMap<String, ExistingSessionRelation> = HashMap::new();
+    for row in rows {
+        let (session_id, parent_session_id) = row?;
+        let relation = relations.entry(session_id.clone()).or_default();
+        relation.exists = true;
+        relation.parent_session_id = parent_session_id.clone();
+        if let Some(parent_session_id) = parent_session_id {
+            relations.entry(parent_session_id).or_default().child_count += 1;
+        }
     }
-  }
 
-  Ok(relations)
+    Ok(relations)
 }
 
-fn upsert_root_conversation_links(conn: &Connection, session_ids: &[String]) -> rusqlite::Result<()> {
-  for session_id in session_ids {
-    conn.execute(
-      "
+fn upsert_root_conversation_links(
+    conn: &Connection,
+    session_ids: &[String],
+) -> rusqlite::Result<()> {
+    for session_id in session_ids {
+        conn.execute(
+            "
       INSERT INTO conversation_links (session_id, root_session_id, parent_session_id, depth)
       VALUES (?1, ?1, NULL, 0)
       ON CONFLICT(session_id) DO UPDATE SET
@@ -1034,69 +731,75 @@ fn upsert_root_conversation_links(conn: &Connection, session_ids: &[String]) -> 
         parent_session_id = excluded.parent_session_id,
         depth = excluded.depth
       ",
-      params![session_id],
-    )?;
-  }
+            params![session_id],
+        )?;
+    }
 
-  Ok(())
+    Ok(())
 }
 
-fn mark_missing_sources(conn: &Connection, present_paths: &HashSet<String>) -> rusqlite::Result<()> {
-  let mut stmt = conn.prepare("SELECT session_id, source_path FROM sessions WHERE source_path IS NOT NULL")?;
-  let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+fn mark_missing_sources(
+    conn: &Connection,
+    present_paths: &HashSet<String>,
+) -> rusqlite::Result<()> {
+    let mut stmt =
+        conn.prepare("SELECT session_id, source_path FROM sessions WHERE source_path IS NOT NULL")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
 
-  for row in rows {
-    let (session_id, source_path) = row?;
-    if !present_paths.contains(&source_path) && !Path::new(&source_path).exists() {
-      conn.execute(
-        "
+    for row in rows {
+        let (session_id, source_path) = row?;
+        if !present_paths.contains(&source_path) && !Path::new(&source_path).exists() {
+            conn.execute(
+                "
         UPDATE sessions
         SET source_state = 'missing', imported_at = ?1
         WHERE session_id = ?2
         ",
-        params![now_utc_string(), session_id],
-      )?;
+                params![now_utc_string(), session_id],
+            )?;
+        }
     }
-  }
-  Ok(())
+    Ok(())
 }
 
 fn prune_import_state(conn: &Connection, present_paths: &HashSet<String>) -> rusqlite::Result<()> {
-  let mut stmt = conn.prepare("SELECT source_path FROM import_state")?;
-  let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-  for row in rows {
-    let source_path = row?;
-    if !present_paths.contains(&source_path) && !Path::new(&source_path).exists() {
-      conn.execute(
-        "DELETE FROM import_state WHERE source_path = ?1",
-        params![source_path],
-      )?;
+    let mut stmt = conn.prepare("SELECT source_path FROM import_state")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let source_path = row?;
+        if !present_paths.contains(&source_path) && !Path::new(&source_path).exists() {
+            conn.execute(
+                "DELETE FROM import_state WHERE source_path = ?1",
+                params![source_path],
+            )?;
+        }
     }
-  }
-  Ok(())
+    Ok(())
 }
 
 fn recompute_conversation_links(conn: &Connection) -> rusqlite::Result<()> {
-  let mut stmt = conn.prepare("SELECT session_id, parent_session_id FROM sessions")?;
-  let rows = stmt.query_map([], |row| {
-    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-  })?;
+    let mut stmt = conn.prepare("SELECT session_id, parent_session_id FROM sessions")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
 
-  let mut parents = HashMap::new();
-  for row in rows {
-    let (session_id, parent_session_id) = row?;
-    parents.insert(session_id, parent_session_id);
-  }
+    let mut parents = HashMap::new();
+    for row in rows {
+        let (session_id, parent_session_id) = row?;
+        parents.insert(session_id, parent_session_id);
+    }
 
-  let mut child_counts: HashMap<String, usize> = HashMap::new();
-  for parent_session_id in parents.values().flatten() {
-    *child_counts.entry(parent_session_id.clone()).or_default() += 1;
-  }
+    let mut child_counts: HashMap<String, usize> = HashMap::new();
+    for parent_session_id in parents.values().flatten() {
+        *child_counts.entry(parent_session_id.clone()).or_default() += 1;
+    }
 
-  for session_id in parents.keys() {
-    let (root_session_id, depth) = resolve_root(session_id, &parents);
-    conn.execute(
-      "
+    for session_id in parents.keys() {
+        let (root_session_id, depth) = resolve_root(session_id, &parents);
+        conn.execute(
+            "
       INSERT INTO conversation_links (session_id, root_session_id, parent_session_id, depth)
       VALUES (?1, ?2, ?3, ?4)
       ON CONFLICT(session_id) DO UPDATE SET
@@ -1104,166 +807,147 @@ fn recompute_conversation_links(conn: &Connection) -> rusqlite::Result<()> {
         parent_session_id = excluded.parent_session_id,
         depth = excluded.depth
       ",
-      params![session_id, root_session_id, parents.get(session_id).cloned().flatten(), depth as i64],
-    )?;
+            params![
+                session_id,
+                root_session_id,
+                parents.get(session_id).cloned().flatten(),
+                depth as i64
+            ],
+        )?;
 
-    conn.execute(
-      "
+        conn.execute(
+            "
       UPDATE sessions
       SET root_session_id = ?1, contains_subagents = ?2
       WHERE session_id = ?3
       ",
-      params![
-        root_session_id,
-        bool_to_i64(child_counts.get(session_id).copied().unwrap_or(0) > 0),
-        session_id,
-      ],
-    )?;
-  }
+            params![
+                root_session_id,
+                bool_to_i64(child_counts.get(session_id).copied().unwrap_or(0) > 0),
+                session_id,
+            ],
+        )?;
+    }
 
-  Ok(())
+    Ok(())
 }
 
 fn resolve_root(
-  start_session_id: &str,
-  parents: &HashMap<String, Option<String>>,
+    start_session_id: &str,
+    parents: &HashMap<String, Option<String>>,
 ) -> (String, usize) {
-  let mut current = start_session_id.to_string();
-  let mut depth = 0usize;
-  let mut seen = HashSet::new();
+    let mut current = start_session_id.to_string();
+    let mut depth = 0usize;
+    let mut seen = HashSet::new();
 
-  while let Some(Some(parent)) = parents.get(&current) {
-    if !seen.insert(current.clone()) {
-      break;
+    while let Some(Some(parent)) = parents.get(&current) {
+        if !seen.insert(current.clone()) {
+            break;
+        }
+        if !parents.contains_key(parent) {
+            return (parent.clone(), depth + 1);
+        }
+        current = parent.clone();
+        depth += 1;
     }
-    if !parents.contains_key(parent) {
-      return (parent.clone(), depth + 1);
-    }
-    current = parent.clone();
-    depth += 1;
-  }
 
-  (current, depth)
-}
-
-fn nested_str(value: &Value, keys: &[&str]) -> Option<String> {
-  let mut current = value;
-  for key in keys {
-    current = current.get(*key)?;
-  }
-  current.as_str().map(ToString::to_string)
-}
-
-fn read_i64(value: &Value, key: &str) -> i64 {
-  value.get(key).and_then(Value::as_i64).unwrap_or_default()
-}
-
-fn read_total_tokens(value: &Value) -> i64 {
-  value.get("total_tokens").and_then(Value::as_i64).unwrap_or_else(|| {
-    read_i64(value, "input_tokens") + read_i64(value, "output_tokens")
-  })
-}
-
-fn read_percent(value: &Value, key: &str) -> Option<i64> {
-  value
-    .get(key)
-    .and_then(|field| field.as_i64().or_else(|| field.as_f64().map(|number| number.round() as i64)))
+    (current, depth)
 }
 
 #[derive(Debug, Clone)]
 struct ImportState {
-  source_path: String,
-  session_id: Option<String>,
-  file_size: i64,
-  file_mtime_ms: i64,
+    source_path: String,
+    session_id: Option<String>,
+    file_size: i64,
+    file_mtime_ms: i64,
 }
 
 #[cfg(test)]
 mod tests {
-  use super::*;
-  use crate::database::{init_db, now_utc_string, open_connection};
-  use rusqlite::OptionalExtension;
-  use tempfile::tempdir;
+    use super::*;
+    use crate::database::{init_db, now_utc_string, open_connection};
+    use rusqlite::OptionalExtension;
+    use tempfile::tempdir;
 
-  #[test]
-  fn diff_usage_handles_growth_and_component_rollbacks() {
-    let previous = TokenUsage {
-      input_tokens: 10,
-      cached_input_tokens: 2,
-      output_tokens: 3,
-      reasoning_output_tokens: 1,
-      total_tokens: 13,
-    };
-    let current = TokenUsage {
-      input_tokens: 18,
-      cached_input_tokens: 5,
-      output_tokens: 7,
-      reasoning_output_tokens: 2,
-      total_tokens: 25,
-    };
-    let delta = diff_usage(&previous, &current);
-    assert_eq!(delta.input_tokens, 8);
-    assert_eq!(delta.cached_input_tokens, 3);
-    assert_eq!(delta.output_tokens, 4);
-    assert_eq!(delta.reasoning_output_tokens, 1);
-    assert_eq!(delta.total_tokens, 12);
+    #[test]
+    fn diff_usage_handles_growth_and_component_rollbacks() {
+        let previous = TokenUsage {
+            input_tokens: 10,
+            cached_input_tokens: 2,
+            output_tokens: 3,
+            reasoning_output_tokens: 1,
+            total_tokens: 13,
+        };
+        let current = TokenUsage {
+            input_tokens: 18,
+            cached_input_tokens: 5,
+            output_tokens: 7,
+            reasoning_output_tokens: 2,
+            total_tokens: 25,
+        };
+        let delta = diff_usage(&previous, &current);
+        assert_eq!(delta.input_tokens, 8);
+        assert_eq!(delta.cached_input_tokens, 3);
+        assert_eq!(delta.output_tokens, 4);
+        assert_eq!(delta.reasoning_output_tokens, 1);
+        assert_eq!(delta.total_tokens, 12);
 
-    let component_rollback = TokenUsage {
-      input_tokens: 28,
-      cached_input_tokens: 3,
-      output_tokens: 12,
-      reasoning_output_tokens: 1,
-      total_tokens: 40,
-    };
-    let delta = diff_usage(&current, &component_rollback);
-    assert_eq!(delta.input_tokens, 10);
-    assert_eq!(delta.cached_input_tokens, 0);
-    assert_eq!(delta.output_tokens, 5);
-    assert_eq!(delta.reasoning_output_tokens, 0);
-    assert_eq!(delta.total_tokens, 15);
-  }
+        let component_rollback = TokenUsage {
+            input_tokens: 28,
+            cached_input_tokens: 3,
+            output_tokens: 12,
+            reasoning_output_tokens: 1,
+            total_tokens: 40,
+        };
+        let delta = diff_usage(&current, &component_rollback);
+        assert_eq!(delta.input_tokens, 10);
+        assert_eq!(delta.cached_input_tokens, 0);
+        assert_eq!(delta.output_tokens, 5);
+        assert_eq!(delta.reasoning_output_tokens, 0);
+        assert_eq!(delta.total_tokens, 15);
+    }
 
-  #[test]
-  fn diff_usage_ignores_non_monotonic_replayed_totals() {
-    let previous = TokenUsage {
-      input_tokens: 18,
-      cached_input_tokens: 5,
-      output_tokens: 7,
-      reasoning_output_tokens: 2,
-      total_tokens: 25,
-    };
-    let replayed = TokenUsage {
-      input_tokens: 17,
-      cached_input_tokens: 4,
-      output_tokens: 6,
-      reasoning_output_tokens: 1,
-      total_tokens: 24,
-    };
-    let delta = diff_usage(&previous, &replayed);
-    assert!(is_zero_delta(&delta));
-  }
+    #[test]
+    fn diff_usage_ignores_non_monotonic_replayed_totals() {
+        let previous = TokenUsage {
+            input_tokens: 18,
+            cached_input_tokens: 5,
+            output_tokens: 7,
+            reasoning_output_tokens: 2,
+            total_tokens: 25,
+        };
+        let replayed = TokenUsage {
+            input_tokens: 17,
+            cached_input_tokens: 4,
+            output_tokens: 6,
+            reasoning_output_tokens: 1,
+            total_tokens: 24,
+        };
+        let delta = diff_usage(&previous, &replayed);
+        assert!(is_zero_delta(&delta));
+    }
 
-  #[test]
-  fn zero_delta_helper_keeps_reasoning_only_growth() {
-    assert!(!is_zero_delta(&TokenUsage {
-      input_tokens: 0,
-      cached_input_tokens: 0,
-      output_tokens: 0,
-      reasoning_output_tokens: 8,
-      total_tokens: 0,
-    }));
-  }
+    #[test]
+    fn zero_delta_helper_keeps_reasoning_only_growth() {
+        assert!(!is_zero_delta(&TokenUsage {
+            input_tokens: 0,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            reasoning_output_tokens: 8,
+            total_tokens: 0,
+        }));
+    }
 
-  #[test]
-  fn scan_prices_gpt_55_fast_mode_does_not_change_api_value() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    #[test]
+    fn scan_prices_gpt_55_fast_mode_does_not_change_api_value() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    let session_id = "12121212-1212-1212-1212-121212121212";
-    let session_path = sessions_dir.join("gpt55.jsonl");
-    std::fs::write(
+        let session_id = "12121212-1212-1212-1212-121212121212";
+        let session_path = sessions_dir.join("gpt55.jsonl");
+        std::fs::write(
       &session_path,
       concat!(
         "{\"timestamp\":\"2026-04-24T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"12121212-1212-1212-1212-121212121212\"}}\n",
@@ -1273,11 +957,11 @@ mod tests {
     )
     .expect("write gpt-5.5 session");
 
-    let db_path = directory.path().join("usage.sqlite");
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("scan");
+        let db_path = directory.path().join("usage.sqlite");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("scan");
 
-    let conn = open_connection(&db_path).expect("open db");
-    let (value_usd, fast_mode_auto, fast_mode_effective): (f64, i64, i64) = conn
+        let conn = open_connection(&db_path).expect("open db");
+        let (value_usd, fast_mode_auto, fast_mode_effective): (f64, i64, i64) = conn
       .query_row(
         "SELECT value_usd, fast_mode_auto, fast_mode_effective FROM usage_events WHERE session_id = ?1",
         params![session_id],
@@ -1285,44 +969,45 @@ mod tests {
       )
       .expect("query usage");
 
-    let standard = (75.0 / 1_000_000.0) * 5.0
-      + (25.0 / 1_000_000.0) * 0.5
-      + (40.0 / 1_000_000.0) * 30.0;
-    assert!((value_usd - standard).abs() < 1e-9);
-    assert_eq!(fast_mode_auto, 0);
-    assert_eq!(fast_mode_effective, 0);
-  }
+        let standard =
+            (75.0 / 1_000_000.0) * 5.0 + (25.0 / 1_000_000.0) * 0.5 + (40.0 / 1_000_000.0) * 30.0;
+        assert!((value_usd - standard).abs() < 1e-9);
+        assert_eq!(fast_mode_auto, 0);
+        assert_eq!(fast_mode_effective, 0);
+    }
 
-  #[test]
-  fn import_state_mismatch_reimports_even_when_file_metadata_is_unchanged() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("archived_sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("archived dir");
+    #[test]
+    fn import_state_mismatch_reimports_even_when_file_metadata_is_unchanged() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("archived_sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("archived dir");
 
-    let child_session_id = "019d4f72-a2ee-77a0-bd4a-76f43b7b299b";
-    let wrong_session_id = "019d4d7c-457e-7020-8b5f-7940eb5e3716";
-    let session_path = sessions_dir.join(format!("rollout-2026-04-03T02-26-46-{child_session_id}.jsonl"));
-    write_session_file_with_parent(
-      &session_path,
-      child_session_id,
-      Some(wrong_session_id),
-      &[("2026-04-02T18:26:46.507Z", 100, 20, 25, 125)],
-    );
+        let child_session_id = "019d4f72-a2ee-77a0-bd4a-76f43b7b299b";
+        let wrong_session_id = "019d4d7c-457e-7020-8b5f-7940eb5e3716";
+        let session_path = sessions_dir.join(format!(
+            "rollout-2026-04-03T02-26-46-{child_session_id}.jsonl"
+        ));
+        write_session_file_with_parent(
+            &session_path,
+            child_session_id,
+            Some(wrong_session_id),
+            &[("2026-04-02T18:26:46.507Z", 100, 20, 25, 125)],
+        );
 
-    let metadata = std::fs::metadata(&session_path).expect("metadata");
-    let file_size = metadata.len() as i64;
-    let file_mtime_ms = metadata
-      .modified()
-      .ok()
-      .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-      .map(|duration| duration.as_millis() as i64)
-      .unwrap_or_default();
+        let metadata = std::fs::metadata(&session_path).expect("metadata");
+        let file_size = metadata.len() as i64;
+        let file_mtime_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or_default();
 
-    let db_path = directory.path().join("usage.sqlite");
-    let conn = open_connection(&db_path).expect("open db");
-    init_db(&conn).expect("init db");
-    conn
+        let db_path = directory.path().join("usage.sqlite");
+        let conn = open_connection(&db_path).expect("open db");
+        init_db(&conn).expect("init db");
+        conn
       .execute(
         "
         INSERT INTO import_state (source_path, session_id, source_bucket, file_size, file_mtime_ms, last_imported_at)
@@ -1337,28 +1022,31 @@ mod tests {
         ],
       )
       .expect("insert stale import state");
-    drop(conn);
+        drop(conn);
 
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("scan");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("scan");
 
-    let conn = open_connection(&db_path).expect("open db");
-    let repaired_session_id: Option<String> = conn
-      .query_row(
-        "SELECT session_id FROM import_state WHERE source_path = ?1",
-        params![session_path.to_string_lossy().to_string()],
-        |row| row.get(0),
-      )
-      .optional()
-      .expect("query repaired import state");
-    assert_eq!(repaired_session_id.as_deref(), Some(child_session_id));
-    assert_eq!(session_usage_totals(&conn, child_session_id), (100, 20, 25, 125, 1));
-  }
+        let conn = open_connection(&db_path).expect("open db");
+        let repaired_session_id: Option<String> = conn
+            .query_row(
+                "SELECT session_id FROM import_state WHERE source_path = ?1",
+                params![session_path.to_string_lossy().to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("query repaired import state");
+        assert_eq!(repaired_session_id.as_deref(), Some(child_session_id));
+        assert_eq!(
+            session_usage_totals(&conn, child_session_id),
+            (100, 20, 25, 125, 1)
+        );
+    }
 
-  #[test]
-  fn parser_keeps_parent_session_and_dedupes_model_context() {
-    let directory = tempdir().expect("tempdir");
-    let session_path = directory.path().join("sample.jsonl");
-    std::fs::write(
+    #[test]
+    fn parser_keeps_parent_session_and_dedupes_model_context() {
+        let directory = tempdir().expect("tempdir");
+        let session_path = directory.path().join("sample.jsonl");
+        std::fs::write(
       &session_path,
       concat!(
         "{\"timestamp\":\"2026-03-24T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"root-child\",\"forked_from_id\":\"root-parent\",\"source\":{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"root-parent\",\"agent_nickname\":\"Hume\",\"agent_role\":\"explorer\"}}}}}\n",
@@ -1369,31 +1057,33 @@ mod tests {
     )
     .expect("write sample");
 
-    let parsed = parse_session_file(
-      &SessionFile {
-        path: session_path,
-        bucket: "active".to_string(),
-        file_size: 0,
-        file_mtime_ms: 0,
-      },
-      &HashMap::new(),
-    )
-    .expect("parse");
+        let parsed = parse_session_file(
+            &SessionFile {
+                path: session_path,
+                bucket: "active".to_string(),
+                file_size: 0,
+                file_mtime_ms: 0,
+            },
+            &HashMap::new(),
+        )
+        .expect("parse");
 
-    assert_eq!(parsed.raw_session.parent_session_id.as_deref(), Some("root-parent"));
-    assert_eq!(parsed.raw_session.agent_nickname.as_deref(), Some("Hume"));
-    assert_eq!(parsed.snapshots.len(), 2);
-    assert_eq!(parsed.latest_plan_type.as_deref(), Some("pro"));
-  }
+        assert_eq!(
+            parsed.raw_session.parent_session_id.as_deref(),
+            Some("root-parent")
+        );
+        assert_eq!(parsed.raw_session.agent_nickname.as_deref(), Some("Hume"));
+        assert_eq!(parsed.usage_deltas.len(), 1);
+        assert_eq!(parsed.latest_plan_type.as_deref(), Some("pro"));
+    }
 
-  #[test]
-  fn parser_prefers_file_matching_session_meta_when_fork_file_replays_parent_meta() {
-    let directory = tempdir().expect("tempdir");
-    let session_path =
-      directory
-        .path()
-        .join("rollout-2026-03-24T00-00-00-55555555-5555-5555-5555-555555555555.jsonl");
-    std::fs::write(
+    #[test]
+    fn parser_prefers_file_matching_session_meta_when_fork_file_replays_parent_meta() {
+        let directory = tempdir().expect("tempdir");
+        let session_path = directory
+            .path()
+            .join("rollout-2026-03-24T00-00-00-55555555-5555-5555-5555-555555555555.jsonl");
+        std::fs::write(
       &session_path,
       concat!(
         "{\"timestamp\":\"2026-03-24T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"55555555-5555-5555-5555-555555555555\",\"forked_from_id\":\"44444444-4444-4444-4444-444444444444\",\"source\":{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"44444444-4444-4444-4444-444444444444\",\"agent_nickname\":\"Scout\",\"agent_role\":\"explore\"}}}}}\n",
@@ -1404,36 +1094,39 @@ mod tests {
     )
     .expect("write fork sample");
 
-    let parsed = parse_session_file(
-      &SessionFile {
-        path: session_path,
-        bucket: "active".to_string(),
-        file_size: 0,
-        file_mtime_ms: 0,
-      },
-      &HashMap::new(),
-    )
-    .expect("parse");
+        let parsed = parse_session_file(
+            &SessionFile {
+                path: session_path,
+                bucket: "active".to_string(),
+                file_size: 0,
+                file_mtime_ms: 0,
+            },
+            &HashMap::new(),
+        )
+        .expect("parse");
 
-    assert_eq!(parsed.raw_session.session_id, "55555555-5555-5555-5555-555555555555");
-    assert_eq!(
-      parsed.raw_session.parent_session_id.as_deref(),
-      Some("44444444-4444-4444-4444-444444444444")
-    );
-    assert_eq!(parsed.raw_session.agent_nickname.as_deref(), Some("Scout"));
-    assert_eq!(parsed.raw_session.agent_role.as_deref(), Some("explore"));
-    assert_eq!(parsed.snapshots.len(), 1);
-  }
+        assert_eq!(
+            parsed.raw_session.session_id,
+            "55555555-5555-5555-5555-555555555555"
+        );
+        assert_eq!(
+            parsed.raw_session.parent_session_id.as_deref(),
+            Some("44444444-4444-4444-4444-444444444444")
+        );
+        assert_eq!(parsed.raw_session.agent_nickname.as_deref(), Some("Scout"));
+        assert_eq!(parsed.raw_session.agent_role.as_deref(), Some("explore"));
+        assert_eq!(parsed.usage_deltas.len(), 1);
+    }
 
-  #[test]
-  fn scan_persists_rate_limit_samples_from_session_events() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    #[test]
+    fn scan_persists_rate_limit_samples_from_session_events() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    let session_path = sessions_dir.join("quota.jsonl");
-    std::fs::write(
+        let session_path = sessions_dir.join("quota.jsonl");
+        std::fs::write(
       &session_path,
       concat!(
         "{\"timestamp\":\"2026-03-26T11:45:00+08:00\",\"type\":\"session_meta\",\"payload\":{\"id\":\"99999999-9999-9999-9999-999999999999\"}}\n",
@@ -1443,13 +1136,13 @@ mod tests {
     )
     .expect("write session");
 
-    let db_path = directory.path().join("usage.sqlite");
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("scan");
+        let db_path = directory.path().join("usage.sqlite");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("scan");
 
-    let conn = open_connection(&db_path).expect("open db");
-    let samples = conn
-      .query_row(
-        "
+        let conn = open_connection(&db_path).expect("open db");
+        let samples = conn
+            .query_row(
+                "
         SELECT
           COUNT(*),
           MIN(bucket),
@@ -1459,34 +1152,33 @@ mod tests {
         FROM rate_limit_samples
         WHERE source_kind = 'session'
         ",
-        [],
-        |row| {
-          Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, i64>(3)?,
-            row.get::<_, i64>(4)?,
-          ))
-        },
-      )
-      .expect("query rate limit samples");
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .expect("query rate limit samples");
 
-    assert_eq!(samples.0, 2);
-    assert_eq!(samples.1, "five_hour".to_string());
-    assert_eq!(samples.2, "seven_day".to_string());
-    assert_eq!(samples.3, 79);
-    assert_eq!(samples.4, 88);
-  }
+        assert_eq!(samples.0, 2);
+        assert_eq!(samples.1, "five_hour".to_string());
+        assert_eq!(samples.2, "seven_day".to_string());
+        assert_eq!(samples.3, 79);
+        assert_eq!(samples.4, 88);
+    }
 
-  #[test]
-  fn parser_supports_legacy_top_level_id_format() {
-    let directory = tempdir().expect("tempdir");
-    let session_path =
-      directory
-        .path()
-        .join("rollout-2025-09-09T16-29-03-0df0be29-d74d-468f-8dda-0630fc6e989e.jsonl");
-    std::fs::write(
+    #[test]
+    fn parser_supports_legacy_top_level_id_format() {
+        let directory = tempdir().expect("tempdir");
+        let session_path = directory
+            .path()
+            .join("rollout-2025-09-09T16-29-03-0df0be29-d74d-468f-8dda-0630fc6e989e.jsonl");
+        std::fs::write(
       &session_path,
       concat!(
         "{\"id\":\"0df0be29-d74d-468f-8dda-0630fc6e989e\",\"timestamp\":\"2025-09-09T08:29:03.118Z\",\"instructions\":null}\n",
@@ -1496,29 +1188,34 @@ mod tests {
     )
     .expect("write sample");
 
-    let parsed = parse_session_file(
-      &SessionFile {
-        path: session_path,
-        bucket: "archived".to_string(),
-        file_size: 0,
-        file_mtime_ms: 0,
-      },
-      &HashMap::new(),
-    )
-    .expect("parse");
+        let parsed = parse_session_file(
+            &SessionFile {
+                path: session_path,
+                bucket: "archived".to_string(),
+                file_size: 0,
+                file_mtime_ms: 0,
+            },
+            &HashMap::new(),
+        )
+        .expect("parse");
 
-    assert_eq!(parsed.raw_session.session_id, "0df0be29-d74d-468f-8dda-0630fc6e989e");
-    assert_eq!(parsed.raw_session.started_at.as_deref(), Some("2025-09-09T08:29:03.118Z"));
-  }
+        assert_eq!(
+            parsed.raw_session.session_id,
+            "0df0be29-d74d-468f-8dda-0630fc6e989e"
+        );
+        assert_eq!(
+            parsed.raw_session.started_at.as_deref(),
+            Some("2025-09-09T08:29:03.118Z")
+        );
+    }
 
-  #[test]
-  fn parser_falls_back_to_session_id_from_filename() {
-    let directory = tempdir().expect("tempdir");
-    let session_path =
-      directory
-        .path()
-        .join("rollout-2026-03-17T18-00-21-019cfb3d-415c-7623-aab0-22e73abcec2e.jsonl");
-    std::fs::write(
+    #[test]
+    fn parser_falls_back_to_session_id_from_filename() {
+        let directory = tempdir().expect("tempdir");
+        let session_path = directory
+            .path()
+            .join("rollout-2026-03-17T18-00-21-019cfb3d-415c-7623-aab0-22e73abcec2e.jsonl");
+        std::fs::write(
       &session_path,
       concat!(
         "{\"record_type\":\"state\"}\n",
@@ -1527,299 +1224,352 @@ mod tests {
     )
     .expect("write sample");
 
-    let parsed = parse_session_file(
-      &SessionFile {
-        path: session_path,
-        bucket: "archived".to_string(),
-        file_size: 0,
-        file_mtime_ms: 0,
-      },
-      &HashMap::new(),
-    )
-    .expect("parse");
+        let parsed = parse_session_file(
+            &SessionFile {
+                path: session_path,
+                bucket: "archived".to_string(),
+                file_size: 0,
+                file_mtime_ms: 0,
+            },
+            &HashMap::new(),
+        )
+        .expect("parse");
 
-    assert_eq!(parsed.raw_session.session_id, "019cfb3d-415c-7623-aab0-22e73abcec2e");
-  }
+        assert_eq!(
+            parsed.raw_session.session_id,
+            "019cfb3d-415c-7623-aab0-22e73abcec2e"
+        );
+    }
 
-  #[test]
-  fn topology_classification_handles_incremental_scan_cases() {
-    let existing_child = ExistingSessionRelation {
-      exists: true,
-      parent_session_id: Some("root-parent".to_string()),
-      child_count: 0,
-    };
-    assert_eq!(
-      classify_topology_maintenance(Some(&existing_child), existing_child.child_count, Some("root-parent")),
-      TopologyMaintenance::None
-    );
-    assert_eq!(
-      classify_topology_maintenance(Some(&existing_child), existing_child.child_count, Some("other-parent")),
-      TopologyMaintenance::RecomputeAll
-    );
+    #[test]
+    fn topology_classification_handles_incremental_scan_cases() {
+        let existing_child = ExistingSessionRelation {
+            exists: true,
+            parent_session_id: Some("root-parent".to_string()),
+            child_count: 0,
+        };
+        assert_eq!(
+            classify_topology_maintenance(
+                Some(&existing_child),
+                existing_child.child_count,
+                Some("root-parent")
+            ),
+            TopologyMaintenance::None
+        );
+        assert_eq!(
+            classify_topology_maintenance(
+                Some(&existing_child),
+                existing_child.child_count,
+                Some("other-parent")
+            ),
+            TopologyMaintenance::RecomputeAll
+        );
 
-    let missing_parent_placeholder = ExistingSessionRelation {
-      exists: false,
-      parent_session_id: None,
-      child_count: 2,
-    };
-    assert_eq!(
-      classify_topology_maintenance(Some(&missing_parent_placeholder), missing_parent_placeholder.child_count, None),
-      TopologyMaintenance::RecomputeAll
-    );
-    assert_eq!(
-      classify_topology_maintenance(None, 0, None),
-      TopologyMaintenance::InsertRootLink
-    );
-    assert_eq!(
-      classify_topology_maintenance(None, 0, Some("root-parent")),
-      TopologyMaintenance::RecomputeAll
-    );
-  }
+        let missing_parent_placeholder = ExistingSessionRelation {
+            exists: false,
+            parent_session_id: None,
+            child_count: 2,
+        };
+        assert_eq!(
+            classify_topology_maintenance(
+                Some(&missing_parent_placeholder),
+                missing_parent_placeholder.child_count,
+                None
+            ),
+            TopologyMaintenance::RecomputeAll
+        );
+        assert_eq!(
+            classify_topology_maintenance(None, 0, None),
+            TopologyMaintenance::InsertRootLink
+        );
+        assert_eq!(
+            classify_topology_maintenance(None, 0, Some("root-parent")),
+            TopologyMaintenance::RecomputeAll
+        );
+    }
 
-  #[test]
-  fn child_usage_update_keeps_root_linked_to_existing_parent() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    #[test]
+    fn child_usage_update_keeps_root_linked_to_existing_parent() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    let parent_session_id = "44444444-4444-4444-4444-444444444444";
-    let child_session_id = "55555555-5555-5555-5555-555555555555";
-    write_session_file(&sessions_dir.join("parent.jsonl"), parent_session_id, &[("2026-03-24T00:00:01Z", 120, 20, 30, 150)]);
-    write_session_file_with_parent(
-      &sessions_dir.join("child.jsonl"),
-      child_session_id,
-      Some(parent_session_id),
-      &[("2026-03-24T00:00:02Z", 80, 10, 15, 95)],
-    );
+        let parent_session_id = "44444444-4444-4444-4444-444444444444";
+        let child_session_id = "55555555-5555-5555-5555-555555555555";
+        write_session_file(
+            &sessions_dir.join("parent.jsonl"),
+            parent_session_id,
+            &[("2026-03-24T00:00:01Z", 120, 20, 30, 150)],
+        );
+        write_session_file_with_parent(
+            &sessions_dir.join("child.jsonl"),
+            child_session_id,
+            Some(parent_session_id),
+            &[("2026-03-24T00:00:02Z", 80, 10, 15, 95)],
+        );
 
-    let db_path = directory.path().join("usage.sqlite");
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
+        let db_path = directory.path().join("usage.sqlite");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
 
-    write_session_file_with_parent(
-      &sessions_dir.join("child.jsonl"),
-      child_session_id,
-      Some(parent_session_id),
-      &[
-        ("2026-03-24T00:00:02Z", 80, 10, 15, 95),
-        ("2026-03-24T00:10:02Z", 160, 20, 25, 185),
-      ],
-    );
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("second scan");
+        write_session_file_with_parent(
+            &sessions_dir.join("child.jsonl"),
+            child_session_id,
+            Some(parent_session_id),
+            &[
+                ("2026-03-24T00:00:02Z", 80, 10, 15, 95),
+                ("2026-03-24T00:10:02Z", 160, 20, 25, 185),
+            ],
+        );
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string()))
+            .expect("second scan");
 
-    let conn = open_connection(&db_path).expect("open db");
-    assert_eq!(
-      session_root_and_subagents(&conn, child_session_id),
-      Some((parent_session_id.to_string(), false))
-    );
-    assert_eq!(
-      session_root_and_subagents(&conn, parent_session_id),
-      Some((parent_session_id.to_string(), true))
-    );
-    assert_eq!(
-      conversation_link(&conn, child_session_id),
-      Some((parent_session_id.to_string(), Some(parent_session_id.to_string()), 1))
-    );
-  }
+        let conn = open_connection(&db_path).expect("open db");
+        assert_eq!(
+            session_root_and_subagents(&conn, child_session_id),
+            Some((parent_session_id.to_string(), false))
+        );
+        assert_eq!(
+            session_root_and_subagents(&conn, parent_session_id),
+            Some((parent_session_id.to_string(), true))
+        );
+        assert_eq!(
+            conversation_link(&conn, child_session_id),
+            Some((
+                parent_session_id.to_string(),
+                Some(parent_session_id.to_string()),
+                1
+            ))
+        );
+    }
 
-  #[test]
-  fn newly_arrived_parent_recomputes_existing_descendant_links() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    #[test]
+    fn newly_arrived_parent_recomputes_existing_descendant_links() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    let parent_session_id = "66666666-6666-6666-6666-666666666666";
-    let child_session_id = "77777777-7777-7777-7777-777777777777";
-    write_session_file_with_parent(
-      &sessions_dir.join("child.jsonl"),
-      child_session_id,
-      Some(parent_session_id),
-      &[("2026-03-24T00:00:02Z", 80, 10, 15, 95)],
-    );
+        let parent_session_id = "66666666-6666-6666-6666-666666666666";
+        let child_session_id = "77777777-7777-7777-7777-777777777777";
+        write_session_file_with_parent(
+            &sessions_dir.join("child.jsonl"),
+            child_session_id,
+            Some(parent_session_id),
+            &[("2026-03-24T00:00:02Z", 80, 10, 15, 95)],
+        );
 
-    let db_path = directory.path().join("usage.sqlite");
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
+        let db_path = directory.path().join("usage.sqlite");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
 
-    write_session_file(
-      &sessions_dir.join("parent.jsonl"),
-      parent_session_id,
-      &[("2026-03-24T00:00:01Z", 120, 20, 30, 150)],
-    );
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("second scan");
+        write_session_file(
+            &sessions_dir.join("parent.jsonl"),
+            parent_session_id,
+            &[("2026-03-24T00:00:01Z", 120, 20, 30, 150)],
+        );
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string()))
+            .expect("second scan");
 
-    let conn = open_connection(&db_path).expect("open db");
-    assert_eq!(
-      session_root_and_subagents(&conn, parent_session_id),
-      Some((parent_session_id.to_string(), true))
-    );
-    assert_eq!(
-      conversation_link(&conn, parent_session_id),
-      Some((parent_session_id.to_string(), None, 0))
-    );
-    assert_eq!(
-      conversation_link(&conn, child_session_id),
-      Some((parent_session_id.to_string(), Some(parent_session_id.to_string()), 1))
-    );
-  }
+        let conn = open_connection(&db_path).expect("open db");
+        assert_eq!(
+            session_root_and_subagents(&conn, parent_session_id),
+            Some((parent_session_id.to_string(), true))
+        );
+        assert_eq!(
+            conversation_link(&conn, parent_session_id),
+            Some((parent_session_id.to_string(), None, 0))
+        );
+        assert_eq!(
+            conversation_link(&conn, child_session_id),
+            Some((
+                parent_session_id.to_string(),
+                Some(parent_session_id.to_string()),
+                1
+            ))
+        );
+    }
 
-  #[test]
-  fn archived_session_reuses_session_id_without_duplicate_billing() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("sessions");
-    let archived_dir = codex_home.join("archived_sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
-    std::fs::create_dir_all(&archived_dir).expect("archived dir");
+    #[test]
+    fn archived_session_reuses_session_id_without_duplicate_billing() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        let archived_dir = codex_home.join("archived_sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+        std::fs::create_dir_all(&archived_dir).expect("archived dir");
 
-    let session_id = "11111111-1111-1111-1111-111111111111";
-    let active_path = sessions_dir.join("sample.jsonl");
-    write_session_file(
-      &active_path,
-      session_id,
-      &[
-        ("2026-03-24T00:00:01Z", 100, 20, 25, 125),
-      ],
-    );
+        let session_id = "11111111-1111-1111-1111-111111111111";
+        let active_path = sessions_dir.join("sample.jsonl");
+        write_session_file(
+            &active_path,
+            session_id,
+            &[("2026-03-24T00:00:01Z", 100, 20, 25, 125)],
+        );
 
-    let db_path = directory.path().join("usage.sqlite");
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
-    let conn = open_connection(&db_path).expect("open db");
-    assert_eq!(session_usage_totals(&conn, session_id), (100, 20, 25, 125, 1));
-    assert_eq!(session_source_state(&conn, session_id), Some("active".to_string()));
+        let db_path = directory.path().join("usage.sqlite");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
+        let conn = open_connection(&db_path).expect("open db");
+        assert_eq!(
+            session_usage_totals(&conn, session_id),
+            (100, 20, 25, 125, 1)
+        );
+        assert_eq!(
+            session_source_state(&conn, session_id),
+            Some("active".to_string())
+        );
 
-    let archived_path = archived_dir.join("sample.jsonl");
-    std::fs::rename(&active_path, &archived_path).expect("move to archived");
+        let archived_path = archived_dir.join("sample.jsonl");
+        std::fs::rename(&active_path, &archived_path).expect("move to archived");
 
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("second scan");
-    let conn = open_connection(&db_path).expect("open db");
-    assert_eq!(session_usage_totals(&conn, session_id), (100, 20, 25, 125, 1));
-    assert_eq!(session_source_state(&conn, session_id), Some("archived".to_string()));
-  }
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string()))
+            .expect("second scan");
+        let conn = open_connection(&db_path).expect("open db");
+        assert_eq!(
+            session_usage_totals(&conn, session_id),
+            (100, 20, 25, 125, 1)
+        );
+        assert_eq!(
+            session_source_state(&conn, session_id),
+            Some("archived".to_string())
+        );
+    }
 
-  #[test]
-  fn deleted_session_keeps_usage_and_marks_source_missing() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    #[test]
+    fn deleted_session_keeps_usage_and_marks_source_missing() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    let session_id = "22222222-2222-2222-2222-222222222222";
-    let session_path = sessions_dir.join("sample.jsonl");
-    write_session_file(
-      &session_path,
-      session_id,
-      &[
-        ("2026-03-24T00:00:01Z", 150, 30, 40, 190),
-      ],
-    );
+        let session_id = "22222222-2222-2222-2222-222222222222";
+        let session_path = sessions_dir.join("sample.jsonl");
+        write_session_file(
+            &session_path,
+            session_id,
+            &[("2026-03-24T00:00:01Z", 150, 30, 40, 190)],
+        );
 
-    let db_path = directory.path().join("usage.sqlite");
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
-    std::fs::remove_file(&session_path).expect("delete source");
+        let db_path = directory.path().join("usage.sqlite");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
+        std::fs::remove_file(&session_path).expect("delete source");
 
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("second scan");
-    let conn = open_connection(&db_path).expect("open db");
-    assert_eq!(session_usage_totals(&conn, session_id), (150, 30, 40, 190, 1));
-    assert_eq!(session_source_state(&conn, session_id), Some("missing".to_string()));
-  }
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string()))
+            .expect("second scan");
+        let conn = open_connection(&db_path).expect("open db");
+        assert_eq!(
+            session_usage_totals(&conn, session_id),
+            (150, 30, 40, 190, 1)
+        );
+        assert_eq!(
+            session_source_state(&conn, session_id),
+            Some("missing".to_string())
+        );
+    }
 
-  #[test]
-  fn restored_session_rebuilds_usage_without_rebilling_old_history() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    #[test]
+    fn restored_session_rebuilds_usage_without_rebilling_old_history() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    let session_id = "33333333-3333-3333-3333-333333333333";
-    let session_path = sessions_dir.join("sample.jsonl");
-    write_session_file(
-      &session_path,
-      session_id,
-      &[
-        ("2026-03-24T00:00:01Z", 100, 20, 25, 125),
-      ],
-    );
+        let session_id = "33333333-3333-3333-3333-333333333333";
+        let session_path = sessions_dir.join("sample.jsonl");
+        write_session_file(
+            &session_path,
+            session_id,
+            &[("2026-03-24T00:00:01Z", 100, 20, 25, 125)],
+        );
 
-    let db_path = directory.path().join("usage.sqlite");
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
-    std::fs::remove_file(&session_path).expect("delete source");
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("second scan");
+        let db_path = directory.path().join("usage.sqlite");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
+        std::fs::remove_file(&session_path).expect("delete source");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string()))
+            .expect("second scan");
 
-    write_session_file(
-      &session_path,
-      session_id,
-      &[
-        ("2026-03-24T00:00:01Z", 100, 20, 25, 125),
-        ("2026-03-24T00:10:01Z", 180, 40, 45, 225),
-      ],
-    );
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("third scan");
+        write_session_file(
+            &session_path,
+            session_id,
+            &[
+                ("2026-03-24T00:00:01Z", 100, 20, 25, 125),
+                ("2026-03-24T00:10:01Z", 180, 40, 45, 225),
+            ],
+        );
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("third scan");
 
-    let conn = open_connection(&db_path).expect("open db");
-    assert_eq!(session_usage_totals(&conn, session_id), (180, 40, 45, 225, 2));
-    assert_eq!(session_source_state(&conn, session_id), Some("active".to_string()));
-  }
+        let conn = open_connection(&db_path).expect("open db");
+        assert_eq!(
+            session_usage_totals(&conn, session_id),
+            (180, 40, 45, 225, 2)
+        );
+        assert_eq!(
+            session_source_state(&conn, session_id),
+            Some("active".to_string())
+        );
+    }
 
-  #[test]
-  fn non_monotonic_token_snapshots_do_not_rebill_replayed_usage() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    #[test]
+    fn non_monotonic_token_snapshots_do_not_rebill_replayed_usage() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    let session_id = "34343434-3434-3434-3434-343434343434";
-    let session_path = sessions_dir.join("sample.jsonl");
-    write_session_file(
-      &session_path,
-      session_id,
-      &[
-        ("2026-05-18T14:42:17Z", 800, 100, 100, 1000),
-        ("2026-05-18T14:42:28Z", 880, 110, 110, 1100),
-        ("2026-05-18T14:42:39Z", 840, 105, 105, 1050),
-        ("2026-05-18T14:42:50Z", 960, 120, 120, 1200),
-      ],
-    );
+        let session_id = "34343434-3434-3434-3434-343434343434";
+        let session_path = sessions_dir.join("sample.jsonl");
+        write_session_file(
+            &session_path,
+            session_id,
+            &[
+                ("2026-05-18T14:42:17Z", 800, 100, 100, 1000),
+                ("2026-05-18T14:42:28Z", 880, 110, 110, 1100),
+                ("2026-05-18T14:42:39Z", 840, 105, 105, 1050),
+                ("2026-05-18T14:42:50Z", 960, 120, 120, 1200),
+            ],
+        );
 
-    let db_path = directory.path().join("usage.sqlite");
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("scan");
+        let db_path = directory.path().join("usage.sqlite");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("scan");
 
-    let conn = open_connection(&db_path).expect("open db");
-    assert_eq!(session_usage_totals(&conn, session_id), (960, 120, 120, 1200, 3));
-  }
+        let conn = open_connection(&db_path).expect("open db");
+        assert_eq!(
+            session_usage_totals(&conn, session_id),
+            (960, 120, 120, 1200, 3)
+        );
+    }
 
-  #[test]
-  fn scan_repairs_existing_overcounted_usage_when_source_metadata_is_unchanged() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    #[test]
+    fn scan_repairs_existing_overcounted_usage_when_source_metadata_is_unchanged() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    let session_id = "35353535-3535-3535-3535-353535353535";
-    let session_path = sessions_dir.join("sample.jsonl");
-    write_session_file(
-      &session_path,
-      session_id,
-      &[
-        ("2026-05-18T14:42:17Z", 800, 100, 100, 1000),
-        ("2026-05-18T14:42:28Z", 880, 110, 110, 1100),
-        ("2026-05-18T14:42:39Z", 840, 105, 105, 1050),
-        ("2026-05-18T14:42:50Z", 960, 120, 120, 1200),
-      ],
-    );
-    let metadata = std::fs::metadata(&session_path).expect("metadata");
-    let file_size = metadata.len() as i64;
-    let file_mtime_ms = metadata
-      .modified()
-      .ok()
-      .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-      .map(|duration| duration.as_millis() as i64)
-      .unwrap_or_default();
+        let session_id = "35353535-3535-3535-3535-353535353535";
+        let session_path = sessions_dir.join("sample.jsonl");
+        write_session_file(
+            &session_path,
+            session_id,
+            &[
+                ("2026-05-18T14:42:17Z", 800, 100, 100, 1000),
+                ("2026-05-18T14:42:28Z", 880, 110, 110, 1100),
+                ("2026-05-18T14:42:39Z", 840, 105, 105, 1050),
+                ("2026-05-18T14:42:50Z", 960, 120, 120, 1200),
+            ],
+        );
+        let metadata = std::fs::metadata(&session_path).expect("metadata");
+        let file_size = metadata.len() as i64;
+        let file_mtime_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or_default();
 
-    let db_path = directory.path().join("usage.sqlite");
-    let conn = open_connection(&db_path).expect("open db");
-    init_db(&conn).expect("init db");
-    conn
+        let db_path = directory.path().join("usage.sqlite");
+        let conn = open_connection(&db_path).expect("open db");
+        init_db(&conn).expect("init db");
+        conn
       .execute(
         "
         INSERT INTO sessions (
@@ -1832,7 +1582,7 @@ mod tests {
         params![session_id, session_path.to_string_lossy().to_string(), now_utc_string()],
       )
       .expect("insert existing session");
-    conn
+        conn
       .execute(
         "
         INSERT INTO import_state (source_path, session_id, source_bucket, file_size, file_mtime_ms, last_imported_at)
@@ -1847,81 +1597,93 @@ mod tests {
         ],
       )
       .expect("insert matching import state");
-    for (input_tokens, cached_input_tokens, output_tokens, total_tokens) in [
-      (800, 100, 100, 1000),
-      (80, 10, 10, 100),
-      (840, 105, 105, 1050),
-      (120, 15, 15, 150),
-    ] {
-      conn
-        .execute(
-          "
+        for (input_tokens, cached_input_tokens, output_tokens, total_tokens) in [
+            (800, 100, 100, 1000),
+            (80, 10, 10, 100),
+            (840, 105, 105, 1050),
+            (120, 15, 15, 150),
+        ] {
+            conn.execute(
+                "
           INSERT INTO usage_events (
             session_id, timestamp, model_id, input_tokens, cached_input_tokens, output_tokens,
             reasoning_output_tokens, total_tokens, value_usd, fast_mode_auto, fast_mode_effective
           )
           VALUES (?1, '2026-05-18T14:42:50Z', 'gpt-5.4', ?2, ?3, ?4, 0, ?5, 0.0, 0, 0)
           ",
-          params![session_id, input_tokens, cached_input_tokens, output_tokens, total_tokens],
-        )
-        .expect("insert stale usage event");
+                params![
+                    session_id,
+                    input_tokens,
+                    cached_input_tokens,
+                    output_tokens,
+                    total_tokens
+                ],
+            )
+            .expect("insert stale usage event");
+        }
+        assert_eq!(
+            session_usage_totals(&conn, session_id),
+            (1840, 230, 230, 2300, 4)
+        );
+        drop(conn);
+
+        let result =
+            perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("scan");
+
+        let conn = open_connection(&db_path).expect("open db");
+        assert_eq!(result.updated_sessions, 1);
+        assert_eq!(
+            session_usage_totals(&conn, session_id),
+            (960, 120, 120, 1200, 3)
+        );
+        let repair_completed: Option<String> = conn
+            .query_row(
+                "SELECT completed_at FROM data_repairs WHERE repair_key = ?1",
+                params![TOKEN_USAGE_MONOTONIC_REPAIR_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("query data repair marker");
+        assert!(repair_completed.is_some());
     }
-    assert_eq!(session_usage_totals(&conn, session_id), (1840, 230, 230, 2300, 4));
-    drop(conn);
 
-    let result = perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("scan");
+    #[test]
+    fn scan_tracks_skipped_token_repair_files_without_reimporting_everything() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    let conn = open_connection(&db_path).expect("open db");
-    assert_eq!(result.updated_sessions, 1);
-    assert_eq!(session_usage_totals(&conn, session_id), (960, 120, 120, 1200, 3));
-    let repair_completed: Option<String> = conn
-      .query_row(
-        "SELECT completed_at FROM data_repairs WHERE repair_key = ?1",
-        params![TOKEN_USAGE_MONOTONIC_REPAIR_KEY],
-        |row| row.get(0),
-      )
-      .optional()
-      .expect("query data repair marker");
-    assert!(repair_completed.is_some());
-  }
+        let session_id = "36363636-3636-3636-3636-363636363636";
+        let session_path = sessions_dir.join("sample.jsonl");
+        write_session_file(
+            &session_path,
+            session_id,
+            &[
+                ("2026-05-18T14:42:17Z", 800, 100, 100, 1000),
+                ("2026-05-18T14:42:28Z", 880, 110, 110, 1100),
+                ("2026-05-18T14:42:39Z", 840, 105, 105, 1050),
+                ("2026-05-18T14:42:50Z", 960, 120, 120, 1200),
+            ],
+        );
+        std::fs::write(sessions_dir.join("unparseable.jsonl"), "not json\n")
+            .expect("write bad session");
 
-  #[test]
-  fn scan_tracks_skipped_token_repair_files_without_reimporting_everything() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
-
-    let session_id = "36363636-3636-3636-3636-363636363636";
-    let session_path = sessions_dir.join("sample.jsonl");
-    write_session_file(
-      &session_path,
-      session_id,
-      &[
-        ("2026-05-18T14:42:17Z", 800, 100, 100, 1000),
-        ("2026-05-18T14:42:28Z", 880, 110, 110, 1100),
-        ("2026-05-18T14:42:39Z", 840, 105, 105, 1050),
-        ("2026-05-18T14:42:50Z", 960, 120, 120, 1200),
-      ],
-    );
-    std::fs::write(sessions_dir.join("unparseable.jsonl"), "not json\n").expect("write bad session");
-
-    let db_path = directory.path().join("usage.sqlite");
-    let conn = open_connection(&db_path).expect("open db");
-    init_db(&conn).expect("init db");
-    conn
-      .execute(
-        "
+        let db_path = directory.path().join("usage.sqlite");
+        let conn = open_connection(&db_path).expect("open db");
+        init_db(&conn).expect("init db");
+        conn.execute(
+            "
         INSERT INTO rate_limit_samples (
           source_kind, source_session_id, bucket, sample_timestamp, limit_id, limit_name,
           plan_type, window_start, resets_at, used_percent, remaining_percent, created_at
         )
         VALUES ('session', 'seed', 'five_hour', ?1, '', '', '', ?1, ?1, 0, 100, ?1)
         ",
-        params![now_utc_string()],
-      )
-      .expect("insert rate limit backfill sentinel");
-    conn
+            params![now_utc_string()],
+        )
+        .expect("insert rate limit backfill sentinel");
+        conn
       .execute(
         "
         INSERT INTO sessions (
@@ -1934,125 +1696,136 @@ mod tests {
         params![session_id, session_path.to_string_lossy().to_string(), now_utc_string()],
       )
       .expect("insert existing session");
-    for (input_tokens, cached_input_tokens, output_tokens, total_tokens) in [
-      (800, 100, 100, 1000),
-      (80, 10, 10, 100),
-      (840, 105, 105, 1050),
-      (120, 15, 15, 150),
-    ] {
-      conn
-        .execute(
-          "
+        for (input_tokens, cached_input_tokens, output_tokens, total_tokens) in [
+            (800, 100, 100, 1000),
+            (80, 10, 10, 100),
+            (840, 105, 105, 1050),
+            (120, 15, 15, 150),
+        ] {
+            conn.execute(
+                "
           INSERT INTO usage_events (
             session_id, timestamp, model_id, input_tokens, cached_input_tokens, output_tokens,
             reasoning_output_tokens, total_tokens, value_usd, fast_mode_auto, fast_mode_effective
           )
           VALUES (?1, '2026-05-18T14:42:50Z', 'gpt-5.4', ?2, ?3, ?4, 0, ?5, 0.0, 0, 0)
           ",
-          params![session_id, input_tokens, cached_input_tokens, output_tokens, total_tokens],
-        )
-        .expect("insert stale usage event");
+                params![
+                    session_id,
+                    input_tokens,
+                    cached_input_tokens,
+                    output_tokens,
+                    total_tokens
+                ],
+            )
+            .expect("insert stale usage event");
+        }
+        drop(conn);
+
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("scan");
+
+        let conn = open_connection(&db_path).expect("open db");
+        assert_eq!(
+            session_usage_totals(&conn, session_id),
+            (960, 120, 120, 1200, 3)
+        );
+        let repair_completed: Option<String> = conn
+            .query_row(
+                "SELECT completed_at FROM data_repairs WHERE repair_key = ?1",
+                params![TOKEN_USAGE_MONOTONIC_REPAIR_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("query data repair marker");
+        assert!(repair_completed.is_some());
+        let pending_path: Option<String> = conn
+            .query_row(
+                "SELECT source_path FROM data_repair_pending_files WHERE repair_key = ?1",
+                params![TOKEN_USAGE_MONOTONIC_REPAIR_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("query pending repair file");
+        assert_eq!(
+            pending_path.as_deref(),
+            Some(
+                sessions_dir
+                    .join("unparseable.jsonl")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        let session_rate_sample_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM rate_limit_samples WHERE source_kind = 'session'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query session rate sample count");
+        assert!(session_rate_sample_count > 0);
+        drop(conn);
+
+        let result =
+            perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("rescan");
+        assert_eq!(result.updated_sessions, 0);
     }
-    drop(conn);
 
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("scan");
+    #[test]
+    fn scan_keeps_pending_token_repair_file_when_persistence_fails() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    let conn = open_connection(&db_path).expect("open db");
-    assert_eq!(session_usage_totals(&conn, session_id), (960, 120, 120, 1200, 3));
-    let repair_completed: Option<String> = conn
-      .query_row(
-        "SELECT completed_at FROM data_repairs WHERE repair_key = ?1",
-        params![TOKEN_USAGE_MONOTONIC_REPAIR_KEY],
-        |row| row.get(0),
-      )
-      .optional()
-      .expect("query data repair marker");
-    assert!(repair_completed.is_some());
-    let pending_path: Option<String> = conn
-      .query_row(
-        "SELECT source_path FROM data_repair_pending_files WHERE repair_key = ?1",
-        params![TOKEN_USAGE_MONOTONIC_REPAIR_KEY],
-        |row| row.get(0),
-      )
-      .optional()
-      .expect("query pending repair file");
-    assert_eq!(
-      pending_path.as_deref(),
-      Some(sessions_dir.join("unparseable.jsonl").to_string_lossy().as_ref())
-    );
-    let session_rate_sample_count: i64 = conn
-      .query_row(
-        "SELECT COUNT(*) FROM rate_limit_samples WHERE source_kind = 'session'",
-        [],
-        |row| row.get(0),
-      )
-      .expect("query session rate sample count");
-    assert!(session_rate_sample_count > 0);
-    drop(conn);
+        let session_id = "37373737-3737-3737-3737-373737373737";
+        let session_path = sessions_dir.join("sample.jsonl");
+        write_session_file(
+            &session_path,
+            session_id,
+            &[("2026-05-18T14:42:17Z", 800, 100, 100, 1000)],
+        );
 
-    let result = perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("rescan");
-    assert_eq!(result.updated_sessions, 0);
-  }
-
-  #[test]
-  fn scan_keeps_pending_token_repair_file_when_persistence_fails() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
-
-    let session_id = "37373737-3737-3737-3737-373737373737";
-    let session_path = sessions_dir.join("sample.jsonl");
-    write_session_file(
-      &session_path,
-      session_id,
-      &[("2026-05-18T14:42:17Z", 800, 100, 100, 1000)],
-    );
-
-    let db_path = directory.path().join("usage.sqlite");
-    let conn = open_connection(&db_path).expect("open db");
-    init_db(&conn).expect("init db");
-    conn
-      .execute(
-        "
+        let db_path = directory.path().join("usage.sqlite");
+        let conn = open_connection(&db_path).expect("open db");
+        init_db(&conn).expect("init db");
+        conn.execute(
+            "
         INSERT INTO data_repairs (repair_key, completed_at)
         VALUES (?1, ?2)
         ",
-        params![TOKEN_USAGE_MONOTONIC_REPAIR_KEY, now_utc_string()],
-      )
-      .expect("insert repair marker");
-    conn
-      .execute(
-        "
+            params![TOKEN_USAGE_MONOTONIC_REPAIR_KEY, now_utc_string()],
+        )
+        .expect("insert repair marker");
+        conn.execute(
+            "
         INSERT INTO data_repair_pending_files (repair_key, source_path, last_error, updated_at)
         VALUES (?1, ?2, 'previous parse error', ?3)
         ",
-        params![
-          TOKEN_USAGE_MONOTONIC_REPAIR_KEY,
-          session_path.to_string_lossy().to_string(),
-          now_utc_string(),
-        ],
-      )
-      .expect("insert pending file");
-    conn
-      .execute_batch(
-        "
+            params![
+                TOKEN_USAGE_MONOTONIC_REPAIR_KEY,
+                session_path.to_string_lossy().to_string(),
+                now_utc_string(),
+            ],
+        )
+        .expect("insert pending file");
+        conn.execute_batch(
+            "
         CREATE TRIGGER fail_usage_event_insert
         BEFORE INSERT ON usage_events
         BEGIN
           SELECT RAISE(ABORT, 'forced usage insert failure');
         END;
         ",
-      )
-      .expect("create failing trigger");
-    drop(conn);
+        )
+        .expect("create failing trigger");
+        drop(conn);
 
-    let error = perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string()))
-      .expect_err("scan should fail while persisting pending repair file");
-    assert!(error.contains("forced usage insert failure"));
+        let error = perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string()))
+            .expect_err("scan should fail while persisting pending repair file");
+        assert!(error.contains("forced usage insert failure"));
 
-    let conn = open_connection(&db_path).expect("open db");
-    let pending_count: i64 = conn
+        let conn = open_connection(&db_path).expect("open db");
+        let pending_count: i64 = conn
       .query_row(
         "SELECT COUNT(*) FROM data_repair_pending_files WHERE repair_key = ?1 AND source_path = ?2",
         params![
@@ -2062,72 +1835,78 @@ mod tests {
         |row| row.get(0),
       )
       .expect("query pending file count");
-    assert_eq!(pending_count, 1);
-  }
+        assert_eq!(pending_count, 1);
+    }
 
-  #[test]
-  fn back_to_back_scans_change_totals_when_active_session_file_grows() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    #[test]
+    fn back_to_back_scans_change_totals_when_active_session_file_grows() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    let session_id = "44444444-4444-4444-4444-444444444444";
-    let session_path = sessions_dir.join("sample.jsonl");
-    write_session_file(
-      &session_path,
-      session_id,
-      &[
-        ("2026-03-24T00:00:01Z", 100, 20, 25, 125),
-      ],
-    );
+        let session_id = "44444444-4444-4444-4444-444444444444";
+        let session_path = sessions_dir.join("sample.jsonl");
+        write_session_file(
+            &session_path,
+            session_id,
+            &[("2026-03-24T00:00:01Z", 100, 20, 25, 125)],
+        );
 
-    let db_path = directory.path().join("usage.sqlite");
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
+        let db_path = directory.path().join("usage.sqlite");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
 
-    let conn = open_connection(&db_path).expect("open db after first scan");
-    assert_eq!(session_usage_totals(&conn, session_id), (100, 20, 25, 125, 1));
-    drop(conn);
+        let conn = open_connection(&db_path).expect("open db after first scan");
+        assert_eq!(
+            session_usage_totals(&conn, session_id),
+            (100, 20, 25, 125, 1)
+        );
+        drop(conn);
 
-    write_session_file(
-      &session_path,
-      session_id,
-      &[
-        ("2026-03-24T00:00:01Z", 100, 20, 25, 125),
-        ("2026-03-24T00:00:10Z", 180, 40, 45, 225),
-      ],
-    );
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("second scan");
+        write_session_file(
+            &session_path,
+            session_id,
+            &[
+                ("2026-03-24T00:00:01Z", 100, 20, 25, 125),
+                ("2026-03-24T00:00:10Z", 180, 40, 45, 225),
+            ],
+        );
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string()))
+            .expect("second scan");
 
-    let conn = open_connection(&db_path).expect("open db after second scan");
-    assert_eq!(session_usage_totals(&conn, session_id), (180, 40, 45, 225, 2));
-  }
+        let conn = open_connection(&db_path).expect("open db after second scan");
+        assert_eq!(
+            session_usage_totals(&conn, session_id),
+            (180, 40, 45, 225, 2)
+        );
+    }
 
-  #[test]
-  fn incomplete_trailing_token_line_is_ignored_until_next_rescan() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    #[test]
+    fn incomplete_trailing_token_line_is_ignored_until_next_rescan() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    let session_id = "55555555-5555-5555-5555-555555555555";
-    let session_path = sessions_dir.join("sample.jsonl");
-    write_session_file(
-      &session_path,
-      session_id,
-      &[
-        ("2026-03-24T00:00:01Z", 100, 20, 25, 125),
-      ],
-    );
+        let session_id = "55555555-5555-5555-5555-555555555555";
+        let session_path = sessions_dir.join("sample.jsonl");
+        write_session_file(
+            &session_path,
+            session_id,
+            &[("2026-03-24T00:00:01Z", 100, 20, 25, 125)],
+        );
 
-    let db_path = directory.path().join("usage.sqlite");
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
+        let db_path = directory.path().join("usage.sqlite");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
 
-    let conn = open_connection(&db_path).expect("open db after first scan");
-    assert_eq!(session_usage_totals(&conn, session_id), (100, 20, 25, 125, 1));
-    drop(conn);
+        let conn = open_connection(&db_path).expect("open db after first scan");
+        assert_eq!(
+            session_usage_totals(&conn, session_id),
+            (100, 20, 25, 125, 1)
+        );
+        drop(conn);
 
-    std::fs::write(
+        std::fs::write(
       &session_path,
       concat!(
         "{\"timestamp\":\"2026-03-24T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"55555555-5555-5555-5555-555555555555\"}}\n",
@@ -2138,45 +1917,52 @@ mod tests {
     )
     .expect("write incomplete session");
 
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("second scan");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string()))
+            .expect("second scan");
 
-    let conn = open_connection(&db_path).expect("open db after incomplete rescan");
-    assert_eq!(session_usage_totals(&conn, session_id), (100, 20, 25, 125, 1));
-    drop(conn);
+        let conn = open_connection(&db_path).expect("open db after incomplete rescan");
+        assert_eq!(
+            session_usage_totals(&conn, session_id),
+            (100, 20, 25, 125, 1)
+        );
+        drop(conn);
 
-    write_session_file(
-      &session_path,
-      session_id,
-      &[
-        ("2026-03-24T00:00:01Z", 100, 20, 25, 125),
-        ("2026-03-24T00:00:10Z", 180, 40, 45, 225),
-      ],
-    );
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("third scan");
+        write_session_file(
+            &session_path,
+            session_id,
+            &[
+                ("2026-03-24T00:00:01Z", 100, 20, 25, 125),
+                ("2026-03-24T00:00:10Z", 180, 40, 45, 225),
+            ],
+        );
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("third scan");
 
-    let conn = open_connection(&db_path).expect("open db after third scan");
-    assert_eq!(session_usage_totals(&conn, session_id), (180, 40, 45, 225, 2));
-  }
+        let conn = open_connection(&db_path).expect("open db after third scan");
+        assert_eq!(
+            session_usage_totals(&conn, session_id),
+            (180, 40, 45, 225, 2)
+        );
+    }
 
-  #[test]
-  fn incomplete_trailing_line_keeps_latest_completed_token_snapshot() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    #[test]
+    fn incomplete_trailing_line_keeps_latest_completed_token_snapshot() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    let session_id = "66666666-6666-6666-6666-666666666666";
-    let session_path = sessions_dir.join("sample.jsonl");
-    write_session_file(
-      &session_path,
-      session_id,
-      &[("2026-03-24T00:00:01Z", 100, 20, 25, 125)],
-    );
+        let session_id = "66666666-6666-6666-6666-666666666666";
+        let session_path = sessions_dir.join("sample.jsonl");
+        write_session_file(
+            &session_path,
+            session_id,
+            &[("2026-03-24T00:00:01Z", 100, 20, 25, 125)],
+        );
 
-    let db_path = directory.path().join("usage.sqlite");
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
+        let db_path = directory.path().join("usage.sqlite");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("first scan");
 
-    std::fs::write(
+        std::fs::write(
       &session_path,
       concat!(
         "{\"timestamp\":\"2026-03-24T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"66666666-6666-6666-6666-666666666666\"}}\n",
@@ -2188,80 +1974,92 @@ mod tests {
     )
     .expect("write active session with incomplete tail");
 
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("second scan");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string()))
+            .expect("second scan");
 
-    let conn = open_connection(&db_path).expect("open db after second scan");
-    assert_eq!(session_usage_totals(&conn, session_id), (180, 40, 45, 225, 2));
-  }
+        let conn = open_connection(&db_path).expect("open db after second scan");
+        assert_eq!(
+            session_usage_totals(&conn, session_id),
+            (180, 40, 45, 225, 2)
+        );
+    }
 
-  #[test]
-  fn scan_keeps_root_and_fork_sessions_distinct_when_child_replays_parent_meta() {
-    let directory = tempdir().expect("tempdir");
-    let codex_home = directory.path().join("codex-home");
-    let sessions_dir = codex_home.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    #[test]
+    fn scan_keeps_root_and_fork_sessions_distinct_when_child_replays_parent_meta() {
+        let directory = tempdir().expect("tempdir");
+        let codex_home = directory.path().join("codex-home");
+        let sessions_dir = codex_home.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
 
-    let parent_session_id = "77777777-7777-7777-7777-777777777777";
-    let child_session_id = "88888888-8888-8888-8888-888888888888";
-    let parent_path =
-      sessions_dir.join(format!("rollout-2026-03-24T00-00-00-{parent_session_id}.jsonl"));
-    let child_path =
-      sessions_dir.join(format!("rollout-2026-03-24T00-05-00-{child_session_id}.jsonl"));
+        let parent_session_id = "77777777-7777-7777-7777-777777777777";
+        let child_session_id = "88888888-8888-8888-8888-888888888888";
+        let parent_path = sessions_dir.join(format!(
+            "rollout-2026-03-24T00-00-00-{parent_session_id}.jsonl"
+        ));
+        let child_path = sessions_dir.join(format!(
+            "rollout-2026-03-24T00-05-00-{child_session_id}.jsonl"
+        ));
 
-    write_session_file(
-      &parent_path,
-      parent_session_id,
-      &[
-        ("2026-03-24T00:00:01Z", 100, 20, 25, 125),
-        ("2026-03-24T00:10:01Z", 180, 40, 45, 225),
-        ("2026-03-24T00:20:01Z", 260, 60, 65, 325),
-      ],
-    );
-    write_replayed_fork_session_file(
-      &child_path,
-      child_session_id,
-      parent_session_id,
-      &[
-        ("2026-03-24T00:05:01Z", 80, 10, 15, 95),
-        ("2026-03-24T00:15:01Z", 140, 20, 25, 165),
-      ],
-    );
+        write_session_file(
+            &parent_path,
+            parent_session_id,
+            &[
+                ("2026-03-24T00:00:01Z", 100, 20, 25, 125),
+                ("2026-03-24T00:10:01Z", 180, 40, 45, 225),
+                ("2026-03-24T00:20:01Z", 260, 60, 65, 325),
+            ],
+        );
+        write_replayed_fork_session_file(
+            &child_path,
+            child_session_id,
+            parent_session_id,
+            &[
+                ("2026-03-24T00:05:01Z", 80, 10, 15, 95),
+                ("2026-03-24T00:15:01Z", 140, 20, 25, 165),
+            ],
+        );
 
-    let db_path = directory.path().join("usage.sqlite");
-    perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("scan");
+        let db_path = directory.path().join("usage.sqlite");
+        perform_scan(&db_path, Some(codex_home.to_string_lossy().to_string())).expect("scan");
 
-    let conn = open_connection(&db_path).expect("open db");
-    assert_eq!(session_usage_totals(&conn, parent_session_id), (260, 60, 65, 325, 3));
-    assert_eq!(session_usage_totals(&conn, child_session_id), (140, 20, 25, 165, 2));
-    assert_eq!(
-      session_root_and_subagents(&conn, parent_session_id),
-      Some((parent_session_id.to_string(), true))
-    );
-    assert_eq!(
-      session_root_and_subagents(&conn, child_session_id),
-      Some((parent_session_id.to_string(), false))
-    );
-    assert_eq!(
-      import_state_session_id(&conn, &parent_path),
-      Some(parent_session_id.to_string())
-    );
-    assert_eq!(
-      import_state_session_id(&conn, &child_path),
-      Some(child_session_id.to_string())
-    );
-  }
+        let conn = open_connection(&db_path).expect("open db");
+        assert_eq!(
+            session_usage_totals(&conn, parent_session_id),
+            (260, 60, 65, 325, 3)
+        );
+        assert_eq!(
+            session_usage_totals(&conn, child_session_id),
+            (140, 20, 25, 165, 2)
+        );
+        assert_eq!(
+            session_root_and_subagents(&conn, parent_session_id),
+            Some((parent_session_id.to_string(), true))
+        );
+        assert_eq!(
+            session_root_and_subagents(&conn, child_session_id),
+            Some((parent_session_id.to_string(), false))
+        );
+        assert_eq!(
+            import_state_session_id(&conn, &parent_path),
+            Some(parent_session_id.to_string())
+        );
+        assert_eq!(
+            import_state_session_id(&conn, &child_path),
+            Some(child_session_id.to_string())
+        );
+    }
 
-  fn write_session_file(path: &Path, session_id: &str, snapshots: &[(&str, i64, i64, i64, i64)]) {
-    write_session_file_with_parent(path, session_id, None, snapshots);
-  }
+    fn write_session_file(path: &Path, session_id: &str, snapshots: &[(&str, i64, i64, i64, i64)]) {
+        write_session_file_with_parent(path, session_id, None, snapshots);
+    }
 
-  fn write_session_file_with_parent(
-    path: &Path,
-    session_id: &str,
-    parent_session_id: Option<&str>,
-    snapshots: &[(&str, i64, i64, i64, i64)],
-  ) {
-    let session_meta = match parent_session_id {
+    fn write_session_file_with_parent(
+        path: &Path,
+        session_id: &str,
+        parent_session_id: Option<&str>,
+        snapshots: &[(&str, i64, i64, i64, i64)],
+    ) {
+        let session_meta = match parent_session_id {
       Some(parent_session_id) => format!(
         "{{\"timestamp\":\"{}\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{}\",\"forked_from_id\":\"{}\"}}}}\n",
         snapshots.first().map(|item| item.0).unwrap_or("2026-03-24T00:00:00Z"),
@@ -2275,42 +2073,42 @@ mod tests {
       ),
     };
 
-    let mut body = session_meta;
-    body.push_str(
+        let mut body = session_meta;
+        body.push_str(
       "{\"timestamp\":\"2026-03-24T00:00:00Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5.4\"}}\n",
     );
 
-    for (timestamp, input_tokens, cached_input_tokens, output_tokens, total_tokens) in snapshots {
-      body.push_str(&format!(
-        concat!(
-          "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{",
-          "\"type\":\"token_count\",",
-          "\"info\":{{\"total_token_usage\":{{",
-          "\"input_tokens\":{},\"cached_input_tokens\":{},\"output_tokens\":{},",
-          "\"reasoning_output_tokens\":0,\"total_tokens\":{}",
-          "}}}},",
-          "\"rate_limits\":{{\"plan_type\":\"pro\"}}",
-          "}}}}\n"
-        ),
-        timestamp,
-        input_tokens,
-        cached_input_tokens,
-        output_tokens,
-        total_tokens
-      ));
+        for (timestamp, input_tokens, cached_input_tokens, output_tokens, total_tokens) in snapshots
+        {
+            body.push_str(&format!(
+                concat!(
+                    "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{",
+                    "\"type\":\"token_count\",",
+                    "\"info\":{{\"total_token_usage\":{{",
+                    "\"input_tokens\":{},\"cached_input_tokens\":{},\"output_tokens\":{},",
+                    "\"reasoning_output_tokens\":0,\"total_tokens\":{}",
+                    "}}}},",
+                    "\"rate_limits\":{{\"plan_type\":\"pro\"}}",
+                    "}}}}\n"
+                ),
+                timestamp, input_tokens, cached_input_tokens, output_tokens, total_tokens
+            ));
+        }
+
+        std::fs::write(path, body).expect("write session");
     }
 
-    std::fs::write(path, body).expect("write session");
-  }
-
-  fn write_replayed_fork_session_file(
-    path: &Path,
-    session_id: &str,
-    parent_session_id: &str,
-    snapshots: &[(&str, i64, i64, i64, i64)],
-  ) {
-    let first_timestamp = snapshots.first().map(|item| item.0).unwrap_or("2026-03-24T00:00:00Z");
-    let mut body = format!(
+    fn write_replayed_fork_session_file(
+        path: &Path,
+        session_id: &str,
+        parent_session_id: &str,
+        snapshots: &[(&str, i64, i64, i64, i64)],
+    ) {
+        let first_timestamp = snapshots
+            .first()
+            .map(|item| item.0)
+            .unwrap_or("2026-03-24T00:00:00Z");
+        let mut body = format!(
       concat!(
         "{{\"timestamp\":\"{}\",\"type\":\"session_meta\",\"payload\":{{",
         "\"id\":\"{}\",\"forked_from_id\":\"{}\",",
@@ -2329,59 +2127,56 @@ mod tests {
       parent_session_id,
     );
 
-    for (timestamp, input_tokens, cached_input_tokens, output_tokens, total_tokens) in snapshots {
-      body.push_str(&format!(
-        concat!(
-          "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{",
-          "\"type\":\"token_count\",",
-          "\"info\":{{\"total_token_usage\":{{",
-          "\"input_tokens\":{},\"cached_input_tokens\":{},\"output_tokens\":{},",
-          "\"reasoning_output_tokens\":0,\"total_tokens\":{}",
-          "}}}},",
-          "\"rate_limits\":{{\"plan_type\":\"pro\"}}",
-          "}}}}\n"
-        ),
-        timestamp,
-        input_tokens,
-        cached_input_tokens,
-        output_tokens,
-        total_tokens
-      ));
+        for (timestamp, input_tokens, cached_input_tokens, output_tokens, total_tokens) in snapshots
+        {
+            body.push_str(&format!(
+                concat!(
+                    "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{",
+                    "\"type\":\"token_count\",",
+                    "\"info\":{{\"total_token_usage\":{{",
+                    "\"input_tokens\":{},\"cached_input_tokens\":{},\"output_tokens\":{},",
+                    "\"reasoning_output_tokens\":0,\"total_tokens\":{}",
+                    "}}}},",
+                    "\"rate_limits\":{{\"plan_type\":\"pro\"}}",
+                    "}}}}\n"
+                ),
+                timestamp, input_tokens, cached_input_tokens, output_tokens, total_tokens
+            ));
+        }
+
+        std::fs::write(path, body).expect("write replayed fork session");
     }
 
-    std::fs::write(path, body).expect("write replayed fork session");
-  }
+    fn session_root_and_subagents(conn: &Connection, session_id: &str) -> Option<(String, bool)> {
+        conn.query_row(
+            "SELECT root_session_id, contains_subagents FROM sessions WHERE session_id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+        )
+        .optional()
+        .expect("query root and subagents")
+    }
 
-  fn session_root_and_subagents(conn: &Connection, session_id: &str) -> Option<(String, bool)> {
-    conn
-      .query_row(
-        "SELECT root_session_id, contains_subagents FROM sessions WHERE session_id = ?1",
-        params![session_id],
-        |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
-      )
-      .optional()
-      .expect("query root and subagents")
-  }
-
-  fn conversation_link(conn: &Connection, session_id: &str) -> Option<(String, Option<String>, i64)> {
-    conn
-      .query_row(
-        "
+    fn conversation_link(
+        conn: &Connection,
+        session_id: &str,
+    ) -> Option<(String, Option<String>, i64)> {
+        conn.query_row(
+            "
         SELECT root_session_id, parent_session_id, depth
         FROM conversation_links
         WHERE session_id = ?1
         ",
-        params![session_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-      )
-      .optional()
-      .expect("query conversation link")
-  }
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .expect("query conversation link")
+    }
 
-  fn session_usage_totals(conn: &Connection, session_id: &str) -> (i64, i64, i64, i64, i64) {
-    conn
-      .query_row(
-        "
+    fn session_usage_totals(conn: &Connection, session_id: &str) -> (i64, i64, i64, i64, i64) {
+        conn.query_row(
+            "
         SELECT
           COALESCE(SUM(input_tokens), 0),
           COALESCE(SUM(cached_input_tokens), 0),
@@ -2391,31 +2186,37 @@ mod tests {
         FROM usage_events
         WHERE session_id = ?1
         ",
-        params![session_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-      )
-      .expect("query usage totals")
-  }
+            params![session_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .expect("query usage totals")
+    }
 
-  fn session_source_state(conn: &Connection, session_id: &str) -> Option<String> {
-    conn
-      .query_row(
-        "SELECT source_state FROM sessions WHERE session_id = ?1",
-        params![session_id],
-        |row| row.get(0),
-      )
-      .optional()
-      .expect("query source state")
-  }
+    fn session_source_state(conn: &Connection, session_id: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT source_state FROM sessions WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .expect("query source state")
+    }
 
-  fn import_state_session_id(conn: &Connection, path: &Path) -> Option<String> {
-    conn
-      .query_row(
-        "SELECT session_id FROM import_state WHERE source_path = ?1",
-        params![path.to_string_lossy().to_string()],
-        |row| row.get(0),
-      )
-      .optional()
-      .expect("query import state session id")
-  }
+    fn import_state_session_id(conn: &Connection, path: &Path) -> Option<String> {
+        conn.query_row(
+            "SELECT session_id FROM import_state WHERE source_path = ?1",
+            params![path.to_string_lossy().to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .expect("query import state session id")
+    }
 }

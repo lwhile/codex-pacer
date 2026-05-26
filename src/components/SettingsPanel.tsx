@@ -5,6 +5,7 @@ import { formatPercent, formatRemainingDuration } from '../app/format'
 import { SUPPORTED_LANGUAGES, type AppLanguage } from '../app/i18n'
 import { useI18n } from '../app/useI18n'
 import type {
+  EditableSyncSettings,
   LiveRateLimitSnapshot,
   MenuBarPopupModuleId,
   OverviewBucket,
@@ -21,7 +22,7 @@ interface SettingsPanelProps {
   onClose: () => void
   onLanguageChange: (language: AppLanguage) => void
   onSave: (payload: {
-    syncSettings: SyncSettings
+    syncSettings: EditableSyncSettings
     subscriptionProfile: SubscriptionProfile
   }) => Promise<void>
 }
@@ -64,6 +65,34 @@ function isMacOs() {
   return typeof navigator !== 'undefined' && navigator.platform.toLowerCase().includes('mac')
 }
 
+function toEditableSyncSettings(settings: SyncSettings | null): EditableSyncSettings | null {
+  if (!settings) return null
+
+  return {
+    codexHome: settings.codexHome,
+    autoScanEnabled: settings.autoScanEnabled,
+    autoScanIntervalMinutes: settings.autoScanIntervalMinutes,
+    liveQuotaRefreshIntervalSeconds: settings.liveQuotaRefreshIntervalSeconds,
+    hideDockIconWhenMenuBarVisible: settings.hideDockIconWhenMenuBarVisible,
+    showMenuBarLogo: settings.showMenuBarLogo,
+    showMenuBarDailyApiValue: settings.showMenuBarDailyApiValue,
+    showMenuBarLiveQuotaPercent: settings.showMenuBarLiveQuotaPercent,
+    menuBarLiveQuotaMetric: settings.menuBarLiveQuotaMetric,
+    menuBarLiveQuotaBucket: settings.menuBarLiveQuotaBucket,
+    menuBarBucket: settings.menuBarBucket,
+    menuBarSpeedShowEmoji: settings.menuBarSpeedShowEmoji,
+    menuBarSpeedFastThresholdPercent: settings.menuBarSpeedFastThresholdPercent,
+    menuBarSpeedSlowThresholdPercent: settings.menuBarSpeedSlowThresholdPercent,
+    menuBarSpeedHealthyEmoji: settings.menuBarSpeedHealthyEmoji,
+    menuBarSpeedFastEmoji: settings.menuBarSpeedFastEmoji,
+    menuBarSpeedSlowEmoji: settings.menuBarSpeedSlowEmoji,
+    menuBarPopupEnabled: settings.menuBarPopupEnabled,
+    menuBarPopupModules: settings.menuBarPopupModules,
+    menuBarPopupShowResetTimeline: settings.menuBarPopupShowResetTimeline,
+    menuBarPopupShowActions: settings.menuBarPopupShowActions,
+  }
+}
+
 export function SettingsPanel({
   isOpen,
   language,
@@ -75,7 +104,9 @@ export function SettingsPanel({
   onSave,
 }: SettingsPanelProps) {
   const { t } = useI18n()
-  const [draftSync, setDraftSync] = useState<SyncSettings | null>(syncSettings)
+  const [draftSync, setDraftSync] = useState<EditableSyncSettings | null>(
+    toEditableSyncSettings(syncSettings),
+  )
   const [draftSubscription, setDraftSubscription] = useState<SubscriptionProfile | null>(
     subscriptionProfile,
   )
@@ -87,11 +118,11 @@ export function SettingsPanel({
     const justOpened = isOpen && !wasOpenRef.current
 
     if (justOpened || (!draftSync && syncSettings) || (!draftSubscription && subscriptionProfile)) {
-      setDraftSync(syncSettings)
+      setDraftSync(toEditableSyncSettings(syncSettings))
       setDraftSubscription(subscriptionProfile)
       setSaving(false)
     } else if (!isOpen && wasOpenRef.current) {
-      setDraftSync(syncSettings)
+      setDraftSync(toEditableSyncSettings(syncSettings))
       setDraftSubscription(subscriptionProfile)
       setSaving(false)
     }

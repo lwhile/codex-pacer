@@ -23,14 +23,26 @@ assert.match(
 
 assert.match(
   apiSource,
-  /customStart:\s*bucket === 'custom' \? customStart \?\? null : null/,
-  'dashboard API should send customStart only for the custom bucket',
+  /const customStart = selection\.bucket === 'custom' \? selection\.customStart \?\? null : null/,
+  'usage window query should keep customStart only for the custom bucket',
 )
 
 assert.match(
   apiSource,
-  /customEnd:\s*bucket === 'custom' \? customEnd \?\? null : null/,
-  'dashboard API should send customEnd only for the custom bucket',
+  /const customEnd = selection\.bucket === 'custom' \? selection\.customEnd \?\? null : null/,
+  'usage window query should keep customEnd only for the custom bucket',
+)
+
+assert.match(
+  apiSource,
+  /function usageWindowCommandArgs\(query: UsageWindowQuery\)[\s\S]*customStart: query\.customStart,[\s\S]*customEnd: query\.customEnd,/,
+  'dashboard API should send the resolved custom range to the backend command',
+)
+
+assert.match(
+  apiSource,
+  /export async function loadDashboard\(query: UsageWindowQuery\)[\s\S]*\.\.\.usageWindowCommandArgs\(query\),[\s\S]*search: query\.search,/,
+  'dashboard load should accept a resolved usage window query',
 )
 
 assert.match(
@@ -59,8 +71,8 @@ assert.match(
 
 assert.match(
   appSource,
-  /loadDashboard\([\s\S]*(?:customStart|requestCustomStart),[\s\S]*(?:customEnd|requestCustomEnd),[\s\S]*\)/,
-  'dashboard load should pass the custom range to the backend',
+  /const requestQuery = resolveUsageWindowQuery\(\{[\s\S]*customStart,[\s\S]*customEnd,[\s\S]*\}\)[\s\S]*loadDashboard\(requestQuery\)/,
+  'dashboard load should pass the resolved custom range query to the backend',
 )
 
 assert.match(

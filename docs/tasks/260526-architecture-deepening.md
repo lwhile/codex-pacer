@@ -1,0 +1,85 @@
+# Architecture Deepening
+## Summary
+Deepen the five architecture review findings into smaller, verifiable refactor slices. The aim is to improve locality and leverage while preserving Codex Pacer behavior.
+## Assumptions
+- The task source is the 2026-05-26 architecture review and the follow-up summary in this conversation.
+- No `CONTEXT.md` or `docs/adr` directory exists in this repository, so task naming follows README and code vocabulary.
+- Public behavior should remain stable unless a subtask explicitly records a behavior correction.
+- Planning mode only creates trackers; implementation starts only after an explicit `lwhile-code-task execute` invocation.
+## Tasks
+- [x] T01 Deepen Usage Window
+  - status: done
+  - owner: main
+  - role: implementer
+  - depends_on: none
+  - goal: Centralize bucket selection, anchor dates, custom ranges, live quota buckets, and historical live-window offsets behind one deeper Usage Window module.
+  - scope: `src-tauri/src/queries.rs`, `src-tauri/src/models.rs`, `src-tauri/src/lib.rs` bucket/window helpers, `src/app/api.ts`, `src/App.tsx`, and focused tests or type definitions needed by this slice.
+  - evidence:
+    - Diff review shows bucket/window rules are centralized in `queries::usage_window` and `src/app/api.ts` query helpers instead of leaking through command glue and React query construction.
+    - Focused Rust tests cover day, week, custom, subscription month, live current window, and historical live window resolution.
+    - `cargo test --manifest-path src-tauri/Cargo.toml --locked` passed with 65 tests.
+    - `npm run build` passed.
+  - notes: Completed after main-agent verification of the surfaced xhigh worker patch. Existing unrelated Rust warnings remain in `rate_limits.rs` test helpers.
+- [x] T02 Make Live Quota Runtime Deep
+  - status: done
+  - owner: main
+  - role: implementer
+  - depends_on: T01
+  - goal: Concentrate live quota TTL, cache, app-server query, persisted-history fallback, selected-window lookup, and freshness semantics behind one deeper Live Quota module.
+  - scope: `src-tauri/src/lib.rs` live rate-limit helpers, `src-tauri/src/rate_limits.rs`, `src-tauri/src/database/rate_limit_samples.rs`, related model types, `src/App.tsx`, `src/menu-bar-popup/MenuBarPopup.tsx`, and focused tests for the changed interface.
+  - evidence:
+    - Diff review shows dashboard and popup callers request quota context through `LiveQuotaRuntime` without duplicating TTL, fallback, or selected bucket rules.
+    - Focused Rust tests cover cached live quota, history fallback, force refresh behavior, and selected 5-hour/7-day windows.
+    - `cargo test --manifest-path src-tauri/Cargo.toml --locked` passed with 70 tests.
+    - `npm run build` passed.
+  - notes: Completed by main after finishing the partial xhigh worker extraction into `live_quota`.
+- [x] T03 Deepen Codex Session Source
+  - status: done
+  - owner: main
+  - role: implementer
+  - depends_on: none
+  - goal: Put JSONL replay, session metadata extraction, token deltas, turn inference, rate-limit sample extraction, and source-state handling behind one Codex Session Source module used by import and conversation detail paths.
+  - scope: `src-tauri/src/importer.rs`, `src-tauri/src/queries.rs`, `src-tauri/src/models.rs`, `src-tauri/src/database/rate_limit_samples.rs`, and focused parser/replay tests.
+  - evidence:
+    - Diff review shows import and conversation detail now share `codex_session_source` replay for metadata, token deltas, rate-limit samples, and turn construction.
+    - Existing importer and query turn tests still pass, with `codex_session_source::tests::replays_metadata_usage_deltas_turns_and_rate_limit_samples` covering token deltas and turn construction from one replay path.
+    - `cargo test --manifest-path src-tauri/Cargo.toml --locked` passed with 66 tests.
+  - notes: Completed by main after cleaning up the stopped worker's formatting churn and preserving `perform_scan` as the public import interface.
+- [x] T04 Narrow Sync Settings Ownership
+  - status: done
+  - owner: main
+  - role: implementer
+  - depends_on: T02
+  - goal: Separate editable settings from runtime-owned scan state so callers cannot accidentally own `last_scan_started_at` or `last_scan_completed_at`.
+  - scope: `src-tauri/src/models.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/database/sync_settings.rs`, `src/app/types.ts`, `src/components/SettingsPanel.tsx`, and focused settings tests.
+  - evidence:
+    - Diff review shows `EditableSyncSettings` and `SyncScanState` separate editable preferences from runtime-owned scan timestamps.
+    - Rust tests verify settings normalization, timestamp preservation, and schema migration behavior.
+    - Frontend build verifies type alignment for the revised editable settings payload.
+    - `cargo test --manifest-path src-tauri/Cargo.toml --locked` passed with 73 tests.
+    - `npm run build` passed.
+  - notes: Completed by main after tightening the frontend save path to send only editable settings.
+- [x] T05 Tighten Model Economics
+  - status: done
+  - owner: main
+  - role: implementer
+  - depends_on: T03
+  - goal: Reduce caller knowledge of catalog maps, pricing resolution, value math, display names, and colors by deepening the Model Economics interface only where current importer and query callers both benefit.
+  - scope: `src-tauri/src/pricing.rs`, `src-tauri/src/importer.rs`, `src-tauri/src/queries.rs`, `src-tauri/src/models.rs`, and focused pricing/import/query tests.
+  - evidence:
+    - Diff review shows OpenAI pricing fetch/parse remains an implementation detail and importer/query callers use `ModelEconomics` for value math, composition components, display names, and colors.
+    - Focused pricing tests cover `ModelEconomics` total/component value calculation and model share display metadata.
+    - `cargo test --manifest-path src-tauri/Cargo.toml --locked model_economics` passed.
+    - `cargo test --manifest-path src-tauri/Cargo.toml --locked scan_prices_gpt_55_fast_mode_does_not_change_api_value` passed.
+    - `cargo test --manifest-path src-tauri/Cargo.toml --locked` passed with 75 tests.
+    - `npm run build` passed.
+  - notes: Completed after keeping parser/pricing seed behavior intact and moving importer/query pricing usage behind the narrower economics interface.
+## Activity Log
+- 2026-05-26: Created task tracker from the architecture review and current conversation.
+- 2026-05-26: Started T01 and T03 with xhigh workers as the first dependency-free execution wave.
+- 2026-05-26: Verified and completed T01; T03 exploration finished with implementation queued next.
+- 2026-05-26: Started T03 implementation worker and T02 read-only exploration for the next execution wave.
+- 2026-05-26: Verified and completed T03; started T02 implementation and T05 read-only exploration.
+- 2026-05-26: Verified and completed T02; started T04 implementation with T05 exploration complete but implementation deferred.
+- 2026-05-26: Verified and completed T04; started final T05 implementation.
+- 2026-05-26: Verified and completed T05; architecture-deepening tracker is complete.

@@ -13,12 +13,17 @@ import {
 } from 'lucide-react'
 
 import {
+  USAGE_BUCKETS,
+  bucketUsesAnchorInput,
   getScanInProgress,
   getConversationDetail,
   getLiveRateLimits,
+  isLiveUsageBucket,
   loadDashboard,
   refreshPricing,
+  resolveUsageWindowQuery,
   scanCodexUsage,
+  selectUsageRateLimitWindow,
   updateSubscriptionProfile,
   updateSyncSettings,
 } from './app/api'
@@ -41,6 +46,7 @@ import type {
   ConversationListItem,
   ConversationSessionSummary,
   ConversationTurnPoint,
+  EditableSyncSettings,
   LiveRateLimitSnapshot,
   ModelShare,
   OverviewBucket,
@@ -60,18 +66,6 @@ const MENU_BAR_POPUP_WINDOW_LABEL = 'menu-bar-popup'
 const MENU_BAR_POPUP_REFRESH_EVENT = 'codex-counter://menu-bar-popup-refresh'
 const MENU_BAR_POPUP_LANGUAGE_EVENT = 'codex-counter://language-changed'
 const PRODUCT_NAME = 'Codex Pacer'
-
-const BUCKETS: OverviewBucket[] = [
-  'five_hour',
-  'day',
-  'seven_day',
-  'week',
-  'subscription_month',
-  'month',
-  'year',
-  'custom',
-  'total',
-]
 
 function App() {
   const { language, setLanguage, t } = useI18n()
@@ -122,22 +116,17 @@ function App() {
   const loadShell = useCallback(async (requestScan = false) => {
     const requestId = latestLoadRequestIdRef.current + 1
     latestLoadRequestIdRef.current = requestId
-    const requestBucket = bucket
-    const requestAnchor = bucketUsesAnchor(requestBucket) ? anchor : null
-    const requestCustomStart = requestBucket === 'custom' ? customStart : null
-    const requestCustomEnd = requestBucket === 'custom' ? customEnd : null
-    const requestSearch = deferredSearch || null
-    const requestLiveWindowOffset = requestBucket === 'five_hour' || requestBucket === 'seven_day' ? liveWindowOffset : 0
-    lastRequestedQueryKeyRef.current = buildQueryKey(
-      requestBucket,
-      requestAnchor,
-      requestCustomStart,
-      requestCustomEnd,
-      requestSearch,
-      requestLiveWindowOffset,
-    )
+    const requestQuery = resolveUsageWindowQuery({
+      bucket,
+      anchor,
+      customStart,
+      customEnd,
+      search: deferredSearch || null,
+      liveWindowOffset,
+    })
+    lastRequestedQueryKeyRef.current = requestQuery.queryKey
     setIsBusy(true)
-    if ((requestBucket === 'five_hour' || requestBucket === 'seven_day') && requestLiveWindowOffset === 0) {
+    if (requestQuery.isCurrentLiveWindow) {
       setStatusMessage(t.status.fetchingLiveQuotaWindow)
     }
     try {
@@ -155,14 +144,7 @@ function App() {
         }
       }
 
-      const snapshot = await loadDashboard(
-        requestBucket,
-        requestAnchor,
-        requestSearch,
-        requestLiveWindowOffset,
-        requestCustomStart,
-        requestCustomEnd,
-      )
+      const snapshot = await loadDashboard(requestQuery)
       if (requestId !== latestLoadRequestIdRef.current) {
         return
       }
@@ -185,14 +167,10 @@ function App() {
         setDashboardRevision((current) => current + 1)
         setLiveWindowOffset(snapshot.overview.liveWindowOffset)
         setLoadedQueryKey(
-          buildQueryKey(
-            requestBucket,
-            requestAnchor,
-            requestCustomStart,
-            requestCustomEnd,
-            requestSearch,
-            snapshot.overview.liveWindowOffset,
-          ),
+          resolveUsageWindowQuery({
+            ...requestQuery,
+            liveWindowOffset: snapshot.overview.liveWindowOffset,
+          }).queryKey,
         )
         setSelectedRootSessionId((current) =>
           current && snapshot.conversations.some((item) => item.rootSessionId === current)
@@ -207,7 +185,7 @@ function App() {
       startTransition(() => {
         setLoadedQueryKey(null)
       })
-      setStatusMessage(t.status.failedToLoad(t.buckets[requestBucket], String(error)))
+      setStatusMessage(t.status.failedToLoad(t.buckets[requestQuery.bucket], String(error)))
     } finally {
       if (requestId === latestLoadRequestIdRef.current) {
         setIsBusy(false)
@@ -215,14 +193,15 @@ function App() {
     }
   }, [anchor, bucket, customEnd, customStart, deferredSearch, liveWindowOffset, t, waitForScanToSettle])
 
-  const currentQueryKey = buildQueryKey(
+  const currentUsageWindowQuery = resolveUsageWindowQuery({
     bucket,
-    bucketUsesAnchor(bucket) ? anchor : null,
-    bucket === 'custom' ? customStart : null,
-    bucket === 'custom' ? customEnd : null,
-    deferredSearch || null,
-    bucket === 'five_hour' || bucket === 'seven_day' ? liveWindowOffset : 0,
-  )
+    anchor,
+    customStart,
+    customEnd,
+    search: deferredSearch || null,
+    liveWindowOffset,
+  })
+  const currentQueryKey = currentUsageWindowQuery.queryKey
 
   useEffect(() => {
     loadShellRef.current = loadShell
@@ -331,7 +310,7 @@ function App() {
   useEffect(() => {
     if (!hasBootstrapped) return
     const refreshMs =
-      bucket === 'five_hour' || bucket === 'seven_day'
+      isLiveUsageBucket(bucket)
         ? (syncSettings?.liveQuotaRefreshIntervalSeconds ?? 300) * 1000
         : 60000
     const interval = window.setInterval(() => {
@@ -380,7 +359,7 @@ function App() {
   }
 
   async function handleSaveSettings(payload: {
-    syncSettings: SyncSettings
+    syncSettings: EditableSyncSettings
     subscriptionProfile: SubscriptionProfile
   }) {
     const [nextSyncSettings, nextSubscriptionProfile] = await Promise.all([
@@ -399,7 +378,7 @@ function App() {
   const snapshotIsCurrent = loadedQueryKey === currentQueryKey
   const activeOverview = snapshotIsCurrent ? overview : null
   const activeConversations = snapshotIsCurrent ? conversations : []
-  const isLiveBucket = bucket === 'five_hour' || bucket === 'seven_day'
+  const isLiveBucket = currentUsageWindowQuery.isLiveBucket
   const activeLiveWindowOffset = activeOverview?.liveWindowOffset ?? liveWindowOffset
   const activeLiveWindowCount = activeOverview?.liveWindowCount ?? (isLiveBucket ? 1 : 0)
   const isHistoricalLiveWindow = isLiveBucket && activeLiveWindowOffset > 0
@@ -422,7 +401,7 @@ function App() {
     isBusy && !shouldShowStatusNotice && isLiveBucket && liveWindowOffset === 0
   const resolvedBucket = bucket
   const resolvedLiveRateLimits = activeOverview?.liveRateLimits ?? liveRateLimits
-  const activeRateLimitWindow = selectActiveRateLimitWindow(resolvedLiveRateLimits, resolvedBucket)
+  const activeRateLimitWindow = selectUsageRateLimitWindow(resolvedLiveRateLimits, resolvedBucket)
   const overviewShareData = buildShareSlices(
     shareDimension,
     activeOverview?.modelShares ?? [],
@@ -506,7 +485,7 @@ function App() {
             <div className="hero-filter-region hero-filter-region--standalone">
               <div className="hero-filter-controls">
                 <div className="pill-strip">
-                  {BUCKETS.map((option) => (
+                  {USAGE_BUCKETS.map((option) => (
                     <button
                       key={option}
                       className={option === bucket ? 'active' : ''}
@@ -550,7 +529,7 @@ function App() {
                       />
                     </label>
                   </div>
-                ) : bucketUsesAnchor(bucket) ? (
+                ) : bucketUsesAnchorInput(bucket) ? (
                   <input
                     aria-label={anchorInputLabel}
                     className="anchor-input anchor-input-inline"
@@ -958,21 +937,6 @@ function MiniCard({ label, value, tone = 'secondary' }: MiniCardProps) {
 
 export default App
 
-function bucketUsesAnchor(bucket: OverviewBucket) {
-  return !['five_hour', 'seven_day', 'custom', 'total'].includes(bucket)
-}
-
-function buildQueryKey(
-  bucket: OverviewBucket,
-  anchor: string | null,
-  customStart: string | null,
-  customEnd: string | null,
-  search: string | null,
-  liveWindowOffset: number,
-) {
-  return [bucket, anchor ?? '', customStart ?? '', customEnd ?? '', search ?? '', String(liveWindowOffset)].join('::')
-}
-
 function formatCustomRangeLabel(windowStart: string | null, windowEnd: string | null, language: 'zh-CN' | 'en') {
   return `${formatShortDate(windowStart, language)} → ${formatShortDate(inclusiveWindowEnd(windowEnd), language)}`
 }
@@ -982,16 +946,6 @@ function inclusiveWindowEnd(windowEnd: string | null) {
   const timestamp = new Date(windowEnd).getTime()
   if (!Number.isFinite(timestamp)) return null
   return new Date(timestamp - 1).toISOString()
-}
-
-function selectActiveRateLimitWindow(
-  liveRateLimits: LiveRateLimitSnapshot | null,
-  bucket: OverviewBucket,
-) {
-  if (!liveRateLimits) return null
-  if (bucket === 'five_hour') return liveRateLimits.primary
-  if (bucket === 'seven_day') return liveRateLimits.secondary
-  return null
 }
 
 function formatTurnHeadline(turn: ConversationTurnPoint, t: TranslationSet) {

@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::models::SyncSettings;
+use crate::models::{EditableSyncSettings, SyncScanState, SyncSettings};
 
 use super::{bool_to_i64, i64_to_bool, now_utc_string};
 
@@ -344,7 +344,7 @@ pub fn get_sync_settings(conn: &Connection) -> rusqlite::Result<SyncSettings> {
     ",
         [],
         |row| {
-            Ok(SyncSettings {
+            let editable = EditableSyncSettings {
                 codex_home: row.get(0)?,
                 auto_scan_enabled: i64_to_bool(row.get::<_, i64>(1)?),
                 auto_scan_interval_minutes: row.get(2)?,
@@ -366,17 +366,23 @@ pub fn get_sync_settings(conn: &Connection) -> rusqlite::Result<SyncSettings> {
                 menu_bar_popup_modules: deserialize_menu_bar_popup_modules(row.get(18)?),
                 menu_bar_popup_show_reset_timeline: i64_to_bool(row.get::<_, i64>(19)?),
                 menu_bar_popup_show_actions: i64_to_bool(row.get::<_, i64>(20)?),
+            };
+            let scan_state = SyncScanState {
                 last_scan_started_at: row.get(21)?,
                 last_scan_completed_at: row.get(22)?,
-                updated_at: row.get(23)?,
-            })
+            };
+            Ok(SyncSettings::from_editable(
+                editable,
+                scan_state,
+                row.get(23)?,
+            ))
         },
     )
 }
 
 pub fn save_sync_settings(
     conn: &Connection,
-    settings: &SyncSettings,
+    settings: &EditableSyncSettings,
 ) -> rusqlite::Result<SyncSettings> {
     let updated_at = now_utc_string();
     conn.execute(
@@ -394,9 +400,9 @@ pub fn save_sync_settings(
       menu_bar_speed_fast_emoji, menu_bar_speed_slow_emoji,
       menu_bar_popup_enabled, menu_bar_popup_modules,
       menu_bar_popup_show_reset_timeline, menu_bar_popup_show_actions,
-      last_scan_started_at, last_scan_completed_at, updated_at
+      updated_at
     )
-    VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+    VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
     ON CONFLICT(singleton_id) DO UPDATE SET
       codex_home = excluded.codex_home,
       auto_scan_enabled = excluded.auto_scan_enabled,
@@ -419,8 +425,6 @@ pub fn save_sync_settings(
       menu_bar_popup_modules = excluded.menu_bar_popup_modules,
       menu_bar_popup_show_reset_timeline = excluded.menu_bar_popup_show_reset_timeline,
       menu_bar_popup_show_actions = excluded.menu_bar_popup_show_actions,
-      last_scan_started_at = excluded.last_scan_started_at,
-      last_scan_completed_at = excluded.last_scan_completed_at,
       updated_at = excluded.updated_at
     ",
     params![
@@ -445,8 +449,6 @@ pub fn save_sync_settings(
       serialize_menu_bar_popup_modules(&settings.menu_bar_popup_modules),
       bool_to_i64(settings.menu_bar_popup_show_reset_timeline),
       bool_to_i64(settings.menu_bar_popup_show_actions),
-      settings.last_scan_started_at,
-      settings.last_scan_completed_at,
       updated_at,
     ],
     )?;
