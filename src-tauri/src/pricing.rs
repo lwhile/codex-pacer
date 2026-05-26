@@ -4,7 +4,7 @@ use std::time::Duration;
 use rusqlite::{params, Connection};
 
 use crate::database::{bool_to_i64, i64_to_bool, now_utc_string};
-use crate::models::{PricingCatalogEntry, TokenUsage};
+use crate::models::{ModelShare, PricingCatalogEntry, TokenUsage};
 
 pub const OPENAI_API_PRICING_URL: &str = "https://developers.openai.com/api/docs/pricing";
 const FALLBACK_PRICING_NOTE: &str =
@@ -17,6 +17,18 @@ pub struct ResolvedPricing {
     pub input_price_per_million: f64,
     pub cached_input_price_per_million: f64,
     pub output_price_per_million: f64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ModelEconomics {
+    catalog: HashMap<String, PricingCatalogEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ModelValueComponents {
+    pub input_usd: f64,
+    pub cached_input_usd: f64,
+    pub output_usd: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -494,6 +506,78 @@ pub fn load_catalog_map(
         .collect())
 }
 
+pub(crate) fn load_model_economics(conn: &Connection) -> rusqlite::Result<ModelEconomics> {
+    Ok(ModelEconomics {
+        catalog: load_catalog_map(conn)?,
+    })
+}
+
+impl ModelEconomics {
+    pub(crate) fn value_usd(&self, model_id: &str, usage: &TokenUsage) -> f64 {
+        calculate_value_usd(usage, self.resolve(model_id).as_ref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty_for_tests() -> Self {
+        Self {
+            catalog: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn value_components_usd(
+        &self,
+        model_id: &str,
+        usage: &TokenUsage,
+    ) -> ModelValueComponents {
+        let Some(pricing) = self.resolve(model_id) else {
+            return ModelValueComponents::default();
+        };
+
+        let input_tokens = usage.input_tokens as f64;
+        let cached_input_tokens = usage.cached_input_tokens as f64;
+        let output_tokens = usage.output_tokens as f64;
+        let uncached_input_tokens = (input_tokens - cached_input_tokens).max(0.0);
+
+        ModelValueComponents {
+            input_usd: (uncached_input_tokens / 1_000_000.0) * pricing.input_price_per_million,
+            cached_input_usd: (cached_input_tokens / 1_000_000.0)
+                * pricing.cached_input_price_per_million,
+            output_usd: (output_tokens / 1_000_000.0) * pricing.output_price_per_million,
+        }
+    }
+
+    pub(crate) fn model_share(
+        &self,
+        model_id: String,
+        api_value_usd: f64,
+        total_tokens: i64,
+        conversation_count: usize,
+    ) -> ModelShare {
+        ModelShare {
+            display_name: display_name_for_model(&model_id),
+            color: model_color(&model_id).to_string(),
+            model_id,
+            api_value_usd,
+            total_tokens,
+            conversation_count,
+        }
+    }
+
+    fn resolve(&self, model_id: &str) -> Option<ResolvedPricing> {
+        resolve_pricing(&self.catalog, model_id)
+    }
+}
+
+impl Default for ModelValueComponents {
+    fn default() -> Self {
+        Self {
+            input_usd: 0.0,
+            cached_input_usd: 0.0,
+            output_usd: 0.0,
+        }
+    }
+}
+
 pub fn resolve_pricing(
     catalog: &HashMap<String, PricingCatalogEntry>,
     model_id: &str,
@@ -662,6 +746,54 @@ mod tests {
             + (10_000.0 / 1_000_000.0) * 30.0;
 
         assert!((value - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn model_economics_calculates_total_and_components_for_cached_input() {
+        let economics = ModelEconomics {
+            catalog: pricing_seed()
+                .into_iter()
+                .map(|entry| (entry.model_id.clone(), entry))
+                .collect(),
+        };
+        let usage = TokenUsage {
+            input_tokens: 1_000_000,
+            cached_input_tokens: 400_000,
+            output_tokens: 100_000,
+            reasoning_output_tokens: 0,
+            total_tokens: 1_100_000,
+        };
+
+        let components = economics.value_components_usd("gpt-5.4", &usage);
+        let total = economics.value_usd("gpt-5.4", &usage);
+
+        assert!((components.input_usd - 1.5).abs() < 1e-9);
+        assert!((components.cached_input_usd - 0.1).abs() < 1e-9);
+        assert!((components.output_usd - 1.5).abs() < 1e-9);
+        assert!(
+            (total - components.input_usd - components.cached_input_usd - components.output_usd)
+                .abs()
+                < 1e-9
+        );
+    }
+
+    #[test]
+    fn model_economics_builds_model_share_with_display_name_and_color() {
+        let economics = ModelEconomics {
+            catalog: pricing_seed()
+                .into_iter()
+                .map(|entry| (entry.model_id.clone(), entry))
+                .collect(),
+        };
+
+        let share = economics.model_share("gpt-5.4-mini".to_string(), 1.25, 42_000, 3);
+
+        assert_eq!(share.model_id, "gpt-5.4-mini");
+        assert_eq!(share.display_name, "GPT-5.4 Mini");
+        assert_eq!(share.color, "#ff915c");
+        assert_eq!(share.api_value_usd, 1.25);
+        assert_eq!(share.total_tokens, 42_000);
+        assert_eq!(share.conversation_count, 3);
     }
 
     #[test]

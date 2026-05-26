@@ -93,7 +93,7 @@ fn ensure_singletons(conn: &Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{SubscriptionProfile, SyncSettings};
+    use crate::models::{EditableSyncSettings, SubscriptionProfile};
 
     #[test]
     fn init_db_adds_menu_bar_flag_to_existing_sync_settings() {
@@ -147,6 +147,49 @@ mod tests {
     }
 
     #[test]
+    fn init_db_preserves_runtime_scan_timestamps_when_migrating_legacy_settings() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+
+        conn.execute_batch(
+            "
+        CREATE TABLE sync_settings (
+          singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+          codex_home TEXT,
+          auto_scan_enabled INTEGER NOT NULL,
+          auto_scan_interval_minutes INTEGER NOT NULL,
+          last_scan_started_at TEXT,
+          last_scan_completed_at TEXT,
+          updated_at TEXT NOT NULL
+        );
+
+        INSERT INTO sync_settings (
+          singleton_id, codex_home, auto_scan_enabled, auto_scan_interval_minutes,
+          last_scan_started_at, last_scan_completed_at, updated_at
+        )
+        VALUES (
+          1, NULL, 1, 5,
+          '2026-05-26T01:00:00Z',
+          '2026-05-26T01:03:00Z',
+          '2026-05-26T01:03:00Z'
+        );
+        ",
+        )
+        .expect("seed legacy schema");
+
+        init_db(&conn).expect("migrate schema");
+        let settings = get_sync_settings(&conn).expect("load settings");
+
+        assert_eq!(
+            settings.last_scan_started_at.as_deref(),
+            Some("2026-05-26T01:00:00Z")
+        );
+        assert_eq!(
+            settings.last_scan_completed_at.as_deref(),
+            Some("2026-05-26T01:03:00Z")
+        );
+    }
+
+    #[test]
     fn init_db_copies_existing_menu_bar_visibility_into_logo_flag() {
         let conn = Connection::open_in_memory().expect("open in-memory database");
 
@@ -187,9 +230,9 @@ mod tests {
 
         save_sync_settings(
             &conn,
-            &SyncSettings {
+            &EditableSyncSettings {
                 hide_dock_icon_when_menu_bar_visible: true,
-                ..SyncSettings::default()
+                ..EditableSyncSettings::default()
             },
         )
         .expect("save settings");
@@ -197,6 +240,35 @@ mod tests {
         let settings = get_sync_settings(&conn).expect("load settings");
 
         assert!(settings.hide_dock_icon_when_menu_bar_visible);
+    }
+
+    #[test]
+    fn save_sync_settings_preserves_runtime_scan_timestamps() {
+        let conn = Connection::open_in_memory().expect("open in-memory database");
+        init_db(&conn).expect("init database");
+
+        set_last_scan_started(&conn, "2026-05-26T02:00:00Z").expect("set scan start");
+        set_last_scan_completed(&conn, "2026-05-26T02:04:00Z").expect("set scan completion");
+        save_sync_settings(
+            &conn,
+            &EditableSyncSettings {
+                auto_scan_enabled: false,
+                ..EditableSyncSettings::default()
+            },
+        )
+        .expect("save editable settings");
+
+        let settings = get_sync_settings(&conn).expect("load settings");
+
+        assert!(!settings.auto_scan_enabled);
+        assert_eq!(
+            settings.last_scan_started_at.as_deref(),
+            Some("2026-05-26T02:00:00Z")
+        );
+        assert_eq!(
+            settings.last_scan_completed_at.as_deref(),
+            Some("2026-05-26T02:04:00Z")
+        );
     }
 
     #[test]
@@ -240,9 +312,9 @@ mod tests {
 
         save_sync_settings(
             &conn,
-            &SyncSettings {
+            &EditableSyncSettings {
                 live_quota_refresh_interval_seconds: 600,
-                ..SyncSettings::default()
+                ..EditableSyncSettings::default()
             },
         )
         .expect("save user preferences");

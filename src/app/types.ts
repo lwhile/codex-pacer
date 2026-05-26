@@ -20,7 +20,7 @@ export type MenuBarPopupModuleId =
   | 'payoff_ratio'
   | 'conversation_count'
 
-export interface SyncSettings {
+export interface EditableSyncSettings {
   codexHome: string | null
   autoScanEnabled: boolean
   autoScanIntervalMinutes: number
@@ -42,8 +42,14 @@ export interface SyncSettings {
   menuBarPopupModules: MenuBarPopupModuleId[]
   menuBarPopupShowResetTimeline: boolean
   menuBarPopupShowActions: boolean
+}
+
+export interface SyncScanState {
   lastScanStartedAt: string | null
   lastScanCompletedAt: string | null
+}
+
+export interface SyncSettings extends EditableSyncSettings, SyncScanState {
   updatedAt: string
 }
 
