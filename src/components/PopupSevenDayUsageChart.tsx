@@ -4,8 +4,10 @@ import { useI18n } from '../app/useI18n'
 
 interface PopupSevenDayUsageChartProps {
   ariaLabel: string
+  className?: string
   data: QuotaTrendPoint[]
   fetchedAt: string | null
+  compact?: boolean
   quota: MenuBarPopupQuotaSnapshot | null
   speed: MenuBarPopupSuggestedSpeed | null
 }
@@ -27,7 +29,15 @@ const PADDING_TOP = 12
 const PADDING_BOTTOM = 14
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000
 
-export function PopupSevenDayUsageChart({ ariaLabel, data, fetchedAt, quota, speed }: PopupSevenDayUsageChartProps) {
+export function PopupSevenDayUsageChart({
+  ariaLabel,
+  className,
+  data,
+  fetchedAt,
+  compact = false,
+  quota,
+  speed,
+}: PopupSevenDayUsageChartProps) {
   const { language } = useI18n()
   const dataTimes = data
     .map((point) => toTimestamp(point.timestamp))
@@ -58,10 +68,15 @@ export function PopupSevenDayUsageChart({ ariaLabel, data, fetchedAt, quota, spe
   })
 
   return (
-    <section aria-label={ariaLabel} className="popup-seven-day-chart">
+    <section
+      aria-label={ariaLabel}
+      className={['popup-seven-day-chart', className, compact ? 'popup-seven-day-chart--compact' : null]
+        .filter(Boolean)
+        .join(' ')}
+    >
       {speed ? (
         <div className={`popup-seven-day-speed-badge popup-seven-day-speed-badge--${speed.status}`}>
-          {speed.emoji ? (
+          {!compact && speed.emoji ? (
             <span aria-hidden="true" className="popup-seven-day-speed-emoji">
               {speed.emoji}
             </span>
@@ -70,9 +85,11 @@ export function PopupSevenDayUsageChart({ ariaLabel, data, fetchedAt, quota, spe
         </div>
       ) : null}
       <div className="popup-seven-day-value-badge">
-        <span aria-hidden="true" className="popup-seven-day-badge-emoji">
+        {!compact ? (
+          <span aria-hidden="true" className="popup-seven-day-badge-emoji">
           💵
-        </span>
+          </span>
+        ) : null}
         <strong>{formatUsd(apiValueUsd, language)}</strong>
       </div>
       <svg aria-hidden="true" className="popup-seven-day-svg" focusable="false" viewBox={`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`}>

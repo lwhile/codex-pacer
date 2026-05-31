@@ -139,10 +139,27 @@ export type TranslationSet = {
     updated: (value: string) => string
     loading: string
     failedTitle: string
+    refreshFailedLabel: string
+    refreshFailedValue: string
     resetIn: (value: string) => string
     speedTitle: string
     speedHint: string
     sevenDayUsageChart: string
+    quota: {
+      fiveHour: string
+      sevenDay: string
+      used: (value: string) => string
+      pace: (value: string) => string
+      noData: string
+      noReset: string
+      noPace: string
+      emptyHint: string
+    }
+    value: {
+      title: string
+      rangeLabel: (value: string) => string
+      payoff: (value: string) => string
+    }
     speedStatus: {
       fast: string
       healthy: string
@@ -159,9 +176,11 @@ export type TranslationSet = {
       conversationCount: string
     }
     actions: {
+      label: string
       openDashboard: string
       refresh: string
       settings: string
+      quit: string
     }
   }
   settings: {
@@ -388,17 +407,34 @@ const translations: Record<AppLanguage, TranslationSet> = {
       updated: (value) => `更新 · ${value}`,
       loading: '正在加载托盘概览…',
       failedTitle: '托盘概览加载失败',
+      refreshFailedLabel: '刷新状态',
+      refreshFailedValue: '刷新失败',
       resetIn: (value) => `${value}后重置`,
       speedTitle: '7天节奏',
       speedHint: '100% = 额度消耗与时间同步；低于 100% 偏快，高于 100% 偏慢',
       sevenDayUsageChart: '7 天使用情况折线图',
+      quota: {
+        fiveHour: '5 小时额度',
+        sevenDay: '7 天额度',
+        used: (value) => `已用 ${value}`,
+        pace: (value) => `节奏：${value}`,
+        noData: '暂无额度数据',
+        noReset: '暂无重置时间',
+        noPace: '暂无节奏',
+        emptyHint: '等待额度快照',
+      },
+      value: {
+        title: '等价价值',
+        rangeLabel: (value) => value,
+        payoff: (value) => `回本比例 ${value}`,
+      },
       speedStatus: {
         fast: '放慢',
         healthy: '正常',
         slow: '可加速',
       },
-      resetTimeline5h: '5h reset',
-      resetTimeline7d: '7d reset',
+      resetTimeline5h: '5 小时重置',
+      resetTimeline7d: '7 天重置',
       modules: {
         apiValue: 'API',
         tokenCount: 'Tokens',
@@ -408,9 +444,11 @@ const translations: Record<AppLanguage, TranslationSet> = {
         conversationCount: '对话',
       },
       actions: {
-        openDashboard: '主窗口',
+        label: '弹窗操作',
+        openDashboard: '使用仪表盘',
         refresh: '刷新',
         settings: '设置',
+        quit: '退出',
       },
     },
     settings: {
@@ -469,7 +507,7 @@ const translations: Record<AppLanguage, TranslationSet> = {
           popupEnabled: '启用托盘弹窗',
           popupEnabledNote: '左键点击托盘项目时，弹出一个紧凑面板展示额度和关键信息。',
           popupModules: '弹窗附加模块',
-          popupModulesNote: '核心额度卡片始终显示；这里可控制附加信息卡片的显示与顺序。',
+          popupModulesNote: '核心额度信息始终显示；这里可控制附加详情行的显示与顺序。',
           popupShowResetTimeline: '显示 reset 时间条',
           popupShowActions: '显示底部操作按钮',
           moveUp: '上移',
@@ -630,10 +668,27 @@ const translations: Record<AppLanguage, TranslationSet> = {
       updated: (value) => `Updated · ${value}`,
       loading: 'Loading tray snapshot…',
       failedTitle: 'Failed to load tray snapshot',
+      refreshFailedLabel: 'Refresh',
+      refreshFailedValue: 'Failed',
       resetIn: (value) => `Resets in ${value}`,
       speedTitle: '7D pace',
       speedHint: '100% = quota and time are aligned; below 100% is faster, above 100% is slower',
       sevenDayUsageChart: '7-day usage line chart',
+      quota: {
+        fiveHour: '5h quota',
+        sevenDay: '7d quota',
+        used: (value) => `${value} used`,
+        pace: (value) => `Pace: ${value}`,
+        noData: 'No quota data',
+        noReset: 'No reset time',
+        noPace: 'No pace',
+        emptyHint: 'Waiting for quota snapshot',
+      },
+      value: {
+        title: 'Value',
+        rangeLabel: (value) => value,
+        payoff: (value) => `Payoff ${value}`,
+      },
       speedStatus: {
         fast: 'Slow down',
         healthy: 'On pace',
@@ -650,9 +705,11 @@ const translations: Record<AppLanguage, TranslationSet> = {
         conversationCount: 'Chats',
       },
       actions: {
+        label: 'Popup actions',
         openDashboard: 'Dashboard',
         refresh: 'Refresh',
         settings: 'Settings',
+        quit: 'Quit',
       },
     },
     settings: {
@@ -711,7 +768,7 @@ const translations: Record<AppLanguage, TranslationSet> = {
           popupEnabled: 'Enable tray popup',
           popupEnabledNote: 'Left-clicking the tray item opens a compact quota popup with the most important metrics.',
           popupModules: 'Popup secondary modules',
-          popupModulesNote: 'Core quota cards always stay visible; use this list to control extra cards and their order.',
+          popupModulesNote: 'Core quota information always stays visible; use this list to control supporting detail rows and their order.',
           popupShowResetTimeline: 'Show reset timeline row',
           popupShowActions: 'Show footer action buttons',
           moveUp: 'Move up',

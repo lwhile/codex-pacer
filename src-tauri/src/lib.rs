@@ -257,6 +257,10 @@ fn handleMenuBarPopupAction(
             refresh_daily_value_menu_bar(state.inner());
             Ok(true)
         }
+        "quit" => {
+            app.exit(0);
+            Ok(true)
+        }
         _ => Err(format!("Unsupported popup action: {action}")),
     }
 }
