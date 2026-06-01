@@ -12,6 +12,18 @@ _Avoid_: Mini dashboard, full dashboard, analytics page
 The primary analysis surface for exploring usage over time, subscription value, quota history, conversations, models, and token composition.
 _Avoid_: Popup, menu bar panel
 
+**Dashboard Surface**:
+The full in-app analysis surface, including the Dashboard shell, sidebar, overview, conversations view, charts, and Settings modal. It shares one visual language distinct from the compact Menu Bar Popup.
+_Avoid_: Settings as separate product, popup surface
+
+**Dashboard Toolbar**:
+The compact control area for selecting usage windows, dates, custom ranges, and live-window navigation in the Dashboard. It is an operational toolbar, not a landing-page hero.
+_Avoid_: Hero, welcome area, marketing header
+
+**Brand Mark**:
+The compact Codex Pacer identity mark used to anchor app surfaces. It may appear as a small blue `C` mark in the Menu Bar Popup and Dashboard sidebar, but it should not become a large hero logo.
+_Avoid_: Hero logo, provider icon, account avatar
+
 **Codex Usage**:
 Usage produced by Codex sessions and Codex quota data. Codex Pacer treats Codex as the only usage source, not as one provider among several.
 _Avoid_: Provider usage, multi-provider account, Claude usage
@@ -19,6 +31,10 @@ _Avoid_: Provider usage, multi-provider account, Claude usage
 **Quota Usage**:
 The portion of a Codex quota window that has already been consumed. In the Menu Bar Popup, progress bars use quota usage as the primary visual measure, while remaining quota, reset time, and pace explain what that usage means.
 _Avoid_: Remaining quota progress, capacity bar, live quota in Chinese UI copy
+
+**Dashboard Quota Analysis**:
+The Dashboard's quota view for comparing used quota, remaining quota, reset timing, historical waste, and cumulative value. Unlike the Menu Bar Popup, it may foreground different quota measures depending on whether the user is inspecting a current or historical window.
+_Avoid_: One-size-fits-all quota usage
 
 **5-Hour Quota Window**:
 The short-term Codex quota window used to spot immediate burn-rate risk.
