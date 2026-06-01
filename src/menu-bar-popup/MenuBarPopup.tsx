@@ -23,7 +23,8 @@ import type { TranslationSet } from '../app/i18n'
 import { useI18n } from '../app/useI18n'
 import { PopupSevenDayUsageChart } from '../components/PopupSevenDayUsageChart'
 
-const POPUP_RESIZE_PADDING = 18
+const POPUP_SHADOW_MARGIN = 6
+const POPUP_RESIZE_PADDING = POPUP_SHADOW_MARGIN * 2
 const PACE_TOLERANCE_PERCENT = 10
 
 type PaceStatus = MenuBarPopupSuggestedSpeed['status']

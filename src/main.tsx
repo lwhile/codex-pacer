@@ -16,6 +16,10 @@ const isMenuBarPopupSurface =
   window.__CODEX_COUNTER_SURFACE__ === 'menu-bar-popup' ||
   searchParams.get('surface') === 'menu-bar-popup'
 
+if (isMenuBarPopupSurface) {
+  document.documentElement.dataset.surface = 'menu-bar-popup'
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <I18nProvider>

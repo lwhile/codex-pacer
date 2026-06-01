@@ -76,6 +76,12 @@ body {
     var(--surface-base);
 }
 
+html[data-surface='menu-bar-popup'],
+html[data-surface='menu-bar-popup'] body,
+html[data-surface='menu-bar-popup'] #root {
+  background: transparent;
+}
+
 button,
 input {
   font: inherit;
@@ -873,8 +879,10 @@ button:disabled:hover {
 }
 
 .menu-popup-shell {
-  --popup-surface: rgba(226, 224, 255, 0.88);
-  --popup-surface-strong: rgba(238, 236, 255, 0.9);
+  --popup-panel-width: 404px;
+  --popup-shadow-margin: 6px;
+  --popup-surface: rgba(242, 241, 255, 0.92);
+  --popup-surface-strong: rgba(248, 247, 255, 0.94);
   --popup-surface-muted: rgba(121, 117, 190, 0.1);
   --popup-line: rgba(91, 87, 145, 0.18);
   --popup-line-strong: rgba(91, 87, 145, 0.26);
@@ -891,17 +899,15 @@ button:disabled:hover {
   justify-content: center;
   align-items: flex-start;
   min-height: 100vh;
-  padding: 8px;
-  background:
-    linear-gradient(145deg, rgba(120, 96, 210, 0.26), transparent 36%),
-    linear-gradient(180deg, rgba(89, 98, 232, 0.7), rgba(52, 59, 208, 0.84));
+  padding: var(--popup-shadow-margin);
+  background: transparent;
 }
 
 .menu-popup-panel {
   display: flex;
   flex-direction: column;
-  width: min(100%, 420px);
-  max-height: calc(100vh - 16px);
+  width: min(100%, var(--popup-panel-width));
+  max-height: calc(100vh - var(--popup-shadow-margin) - var(--popup-shadow-margin));
   overflow: auto;
   padding: 16px 20px 14px;
   border-radius: 22px;
@@ -911,7 +917,7 @@ button:disabled:hover {
     var(--popup-surface);
   border: 1px solid rgba(255, 255, 255, 0.54);
   box-shadow:
-    0 26px 58px rgba(24, 28, 117, 0.35),
+    0 5px 14px rgba(34, 37, 112, 0.18),
     inset 0 1px 0 rgba(255, 255, 255, 0.58);
   backdrop-filter: blur(22px) saturate(1.16);
   scrollbar-gutter: stable;

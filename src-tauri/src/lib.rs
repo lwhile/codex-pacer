@@ -46,7 +46,10 @@ const MAIN_WINDOW_LABEL: &str = "main";
 const MENU_BAR_POPUP_WINDOW_LABEL: &str = "menu-bar-popup";
 const MENU_BAR_POPUP_OPEN_SETTINGS_EVENT: &str = "codex-counter://open-settings";
 const MENU_BAR_POPUP_REFRESH_EVENT: &str = "codex-counter://menu-bar-popup-refresh";
-const MENU_BAR_POPUP_WIDTH: f64 = 420.0;
+const MENU_BAR_POPUP_SHADOW_MARGIN: f64 = 6.0;
+const MENU_BAR_POPUP_PANEL_WIDTH: f64 = 404.0;
+const MENU_BAR_POPUP_WIDTH: f64 =
+    MENU_BAR_POPUP_PANEL_WIDTH + (MENU_BAR_POPUP_SHADOW_MARGIN * 2.0);
 const MENU_BAR_POPUP_INITIAL_HEIGHT: f64 = MENU_BAR_POPUP_MIN_HEIGHT;
 const MENU_BAR_POPUP_MIN_HEIGHT: f64 = 260.0;
 const MENU_BAR_POPUP_MAX_HEIGHT: f64 = 760.0;
@@ -946,10 +949,11 @@ fn build_menu_bar_popup_window(app: &AppHandle) -> Result<WebviewWindow, String>
     .visible(false)
     .focused(false)
     .decorations(false)
+    .transparent(true)
     .always_on_top(true)
     .skip_taskbar(true)
     .accept_first_mouse(true)
-    .shadow(true)
+    .shadow(false)
     .initialization_script("window.__CODEX_COUNTER_SURFACE__ = 'menu-bar-popup';")
     .build()
     .map_err(|error| error.to_string())
@@ -1846,7 +1850,9 @@ mod tests {
         )
         .position;
 
-        assert_eq!(position.x, 6456);
+        let expected_x =
+            3840 + 3456 - logical_to_physical_i32(MENU_BAR_POPUP_WIDTH, 2.0);
+        assert_eq!(position.x, expected_x);
         assert_eq!(position.y, 80);
     }
 
