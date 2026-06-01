@@ -139,10 +139,27 @@ export type TranslationSet = {
     updated: (value: string) => string
     loading: string
     failedTitle: string
+    refreshFailedLabel: string
+    refreshFailedValue: string
     resetIn: (value: string) => string
     speedTitle: string
     speedHint: string
     sevenDayUsageChart: string
+    quota: {
+      fiveHour: string
+      sevenDay: string
+      used: (value: string) => string
+      pace: (value: string) => string
+      noData: string
+      noReset: string
+      noPace: string
+      emptyHint: string
+    }
+    value: {
+      title: string
+      rangeLabel: (value: string) => string
+      payoff: (value: string) => string
+    }
     speedStatus: {
       fast: string
       healthy: string
@@ -159,9 +176,11 @@ export type TranslationSet = {
       conversationCount: string
     }
     actions: {
+      label: string
       openDashboard: string
       refresh: string
       settings: string
+      quit: string
     }
   }
   settings: {
@@ -292,13 +311,13 @@ const translations: Record<AppLanguage, TranslationSet> = {
     },
     status: {
       waitingForFirstScan: '等待首次扫描…',
-      fetchingLiveQuotaWindow: '正在获取 live quota 窗口…',
+      fetchingLiveQuotaWindow: '正在获取额度窗口…',
       scannedFiles: (files, sessions) => `已扫描 ${files} 个文件，刷新 ${sessions} 个会话。`,
       backgroundScanAlreadyRunning: '后台扫描已在进行中，正在刷新本地快照。',
       failedToLoad: (bucketLabel, error) => `加载${bucketLabel}失败：${error}`,
       pricingRefreshed: '已按 OpenAI 标准短上下文定价刷新目录。',
       settingsSaved: '设置已保存。',
-      waitingLiveQuota: '等待 live quota',
+      waitingLiveQuota: '等待额度数据',
     },
     buckets: {
       five_hour: '5小时',
@@ -319,7 +338,7 @@ const translations: Record<AppLanguage, TranslationSet> = {
       historicalSevenDayWindow: '历史 7 天额度窗口',
     },
     metrics: {
-      apiValue: 'API 等价价值（标准短上下文）',
+      apiValue: '等价价值（标准短上下文）',
       wastedQuota: '浪费额度',
       remainingQuota: '剩余额度',
       peakUsed: (value) => `峰值已用 ${value}`,
@@ -364,7 +383,7 @@ const translations: Record<AppLanguage, TranslationSet> = {
       trendEyebrow: '趋势',
       valueAndTokens: '价值与 Tokens',
       valueVsTokens: '价值 / Tokens',
-      apiValue: 'API 价值',
+      apiValue: '等价价值',
       tokens: 'Tokens',
       noShareData: '当前窗口没有可用占比数据。',
       dimensionControlLabel: '分布维度',
@@ -373,12 +392,12 @@ const translations: Record<AppLanguage, TranslationSet> = {
       byStructure: '按结构',
       byValue: '按价值',
       byTokens: '按 tokens',
-      liveQuotaEyebrow: 'Live quota',
+      liveQuotaEyebrow: '额度',
       fiveHourQuotaTrend: '5 小时额度轨迹',
       sevenDayQuotaTrend: '7 天额度轨迹',
       historicalQuotaNote: '完整历史窗口 / 剩余额度 / 累积价值',
       currentQuotaNote: '当前窗口起点到重置点 / 剩余额度 / 累积价值',
-      noLiveQuotaHistory: '当前窗口还没有可用的 live quota 历史记录。',
+      noLiveQuotaHistory: '当前窗口还没有可用的额度历史记录。',
       remaining: '剩余',
       cumulativeValue: '累积价值',
       windowValue: '窗口价值',
@@ -388,19 +407,36 @@ const translations: Record<AppLanguage, TranslationSet> = {
       updated: (value) => `更新 · ${value}`,
       loading: '正在加载托盘概览…',
       failedTitle: '托盘概览加载失败',
+      refreshFailedLabel: '刷新状态',
+      refreshFailedValue: '刷新失败',
       resetIn: (value) => `${value}后重置`,
       speedTitle: '7天节奏',
       speedHint: '100% = 额度消耗与时间同步；低于 100% 偏快，高于 100% 偏慢',
       sevenDayUsageChart: '7 天使用情况折线图',
+      quota: {
+        fiveHour: '5 小时额度',
+        sevenDay: '7 天额度',
+        used: (value) => `已用 ${value}`,
+        pace: (value) => `节奏：${value}`,
+        noData: '暂无额度数据',
+        noReset: '暂无重置时间',
+        noPace: '暂无节奏',
+        emptyHint: '等待额度快照',
+      },
+      value: {
+        title: '等价价值',
+        rangeLabel: (value) => value,
+        payoff: (value) => `回本比例 ${value}`,
+      },
       speedStatus: {
         fast: '放慢',
         healthy: '正常',
         slow: '可加速',
       },
-      resetTimeline5h: '5h reset',
-      resetTimeline7d: '7d reset',
+      resetTimeline5h: '5 小时重置',
+      resetTimeline7d: '7 天重置',
       modules: {
-        apiValue: 'API',
+        apiValue: '等价价值',
         tokenCount: 'Tokens',
         scanFreshness: '上次扫描',
         liveQuotaFreshness: '额度快照',
@@ -408,9 +444,11 @@ const translations: Record<AppLanguage, TranslationSet> = {
         conversationCount: '对话',
       },
       actions: {
-        openDashboard: '主窗口',
+        label: '弹窗操作',
+        openDashboard: '使用仪表盘',
         refresh: '刷新',
         settings: '设置',
+        quit: '退出',
       },
     },
     settings: {
@@ -427,30 +465,30 @@ const translations: Record<AppLanguage, TranslationSet> = {
         sync: {
           eyebrow: '同步',
           title: '扫描与数据源',
-          description: '控制 Codex 数据目录、自动扫描频率，以及 live quota 的刷新周期。',
+          description: '控制 Codex 数据目录、自动扫描频率，以及额度刷新周期。',
           codexHome: 'Codex home',
           codexHomePlaceholder: '默认使用 CODEX_HOME 或 ~/.codex',
           autoScanEnabled: '启用自动扫描',
           autoScanEnabledNote: '关闭后仅保留手动扫描，不再按周期自动刷新数据。',
           autoScanIntervalMinutes: '自动扫描间隔（分钟）',
-          liveQuotaRefreshIntervalSeconds: 'Live quota 刷新间隔（分钟）',
-          liveQuotaRefreshNote: '独立控制 `5小时 / 7天` live quota 的主动刷新与历史持久化频率。',
+          liveQuotaRefreshIntervalSeconds: '额度刷新间隔（分钟）',
+          liveQuotaRefreshNote: '独立控制 `5小时 / 7天` 额度的主动刷新与历史持久化频率。',
         },
         menuBar: {
           eyebrow: '托盘',
           title: '菜单栏 / 系统托盘显示',
-          description: '统一管理托盘里的 logo、金额、live quota 指标和指标来源。',
+          description: '统一管理托盘里的 logo、金额、额度指标和指标来源。',
           hideDockIcon: '菜单栏可见时隐藏程序坞图标',
           hideDockIconNote: '启用后应用以菜单栏作为入口；若菜单栏项目被隐藏，程序坞图标会保持显示。',
           showLogo: '显示 logo',
           showLogoNote: '关闭后仅保留文字内容；若同时关闭所有文字指标，托盘项目会隐藏。',
-          showApiValue: '显示 API 价值',
-          showApiValueNote: '关闭后仍可单独保留 logo 或 live quota 指标。',
-          showLiveQuotaMetric: '显示 live quota 指标',
-          showLiveQuotaMetricNote: '在金额右侧附加显示一个 live quota 指标。',
+          showApiValue: '显示等价价值',
+          showApiValueNote: '关闭后仍可单独保留 logo 或额度指标。',
+          showLiveQuotaMetric: '显示额度指标',
+          showLiveQuotaMetricNote: '在金额右侧附加显示一个额度指标。',
           range: '托盘统计范围',
-          rangeNote: '选择托盘金额对应的统计尺度。`5小时 / 7天` 会使用 Codex live rate limits 当前窗口。',
-          liveMetric: '托盘 live 指标',
+          rangeNote: '选择托盘金额对应的统计尺度。`5小时 / 7天` 会使用 Codex 当前额度窗口。',
+          liveMetric: '托盘额度指标',
           liveMetricRemainingPercent: '剩余百分比',
           liveMetricSuggestedUsageSpeed: '建议使用速度百分比',
           liveMetricNote: '`建议使用速度百分比 = 剩余额度 ÷ 剩余时间占比 × 100%`。`100%` 表示节奏健康；越低说明用得越快，越高说明还能更积极使用。',
@@ -469,8 +507,8 @@ const translations: Record<AppLanguage, TranslationSet> = {
           popupEnabled: '启用托盘弹窗',
           popupEnabledNote: '左键点击托盘项目时，弹出一个紧凑面板展示额度和关键信息。',
           popupModules: '弹窗附加模块',
-          popupModulesNote: '核心额度卡片始终显示；这里可控制附加信息卡片的显示与顺序。',
-          popupShowResetTimeline: '显示 reset 时间条',
+          popupModulesNote: '核心额度信息始终显示；这里可控制附加详情行的显示与顺序。',
+          popupShowResetTimeline: '显示重置时间条',
           popupShowActions: '显示底部操作按钮',
           moveUp: '上移',
           moveDown: '下移',
@@ -487,9 +525,9 @@ const translations: Record<AppLanguage, TranslationSet> = {
           billingAnchorDayNote: '订阅月会按这个日期切分。例如设置为 23，则统计范围是每月 23 号到次月 22 号。',
         },
         liveQuota: {
-          eyebrow: 'Live Quota',
+          eyebrow: '额度',
           title: '当前额度窗口',
-          description: '总览中的 `5小时 / 7天` 视图和这里使用同一份 live quota 快照与刷新周期。',
+          description: '总览中的 `5小时 / 7天` 视图和这里使用同一份额度快照与刷新周期。',
           remaining: (value) => `剩余 ${value}`,
           timeLeft: (value) => `还剩 ${value}`,
         },
@@ -630,10 +668,27 @@ const translations: Record<AppLanguage, TranslationSet> = {
       updated: (value) => `Updated · ${value}`,
       loading: 'Loading tray snapshot…',
       failedTitle: 'Failed to load tray snapshot',
+      refreshFailedLabel: 'Refresh',
+      refreshFailedValue: 'Failed',
       resetIn: (value) => `Resets in ${value}`,
       speedTitle: '7D pace',
       speedHint: '100% = quota and time are aligned; below 100% is faster, above 100% is slower',
       sevenDayUsageChart: '7-day usage line chart',
+      quota: {
+        fiveHour: '5h quota',
+        sevenDay: '7d quota',
+        used: (value) => `${value} used`,
+        pace: (value) => `Pace: ${value}`,
+        noData: 'No quota data',
+        noReset: 'No reset time',
+        noPace: 'No pace',
+        emptyHint: 'Waiting for quota snapshot',
+      },
+      value: {
+        title: 'Value',
+        rangeLabel: (value) => value,
+        payoff: (value) => `Payoff ${value}`,
+      },
       speedStatus: {
         fast: 'Slow down',
         healthy: 'On pace',
@@ -650,9 +705,11 @@ const translations: Record<AppLanguage, TranslationSet> = {
         conversationCount: 'Chats',
       },
       actions: {
+        label: 'Popup actions',
         openDashboard: 'Dashboard',
         refresh: 'Refresh',
         settings: 'Settings',
+        quit: 'Quit',
       },
     },
     settings: {
@@ -711,7 +768,7 @@ const translations: Record<AppLanguage, TranslationSet> = {
           popupEnabled: 'Enable tray popup',
           popupEnabledNote: 'Left-clicking the tray item opens a compact quota popup with the most important metrics.',
           popupModules: 'Popup secondary modules',
-          popupModulesNote: 'Core quota cards always stay visible; use this list to control extra cards and their order.',
+          popupModulesNote: 'Core quota information always stays visible; use this list to control supporting detail rows and their order.',
           popupShowResetTimeline: 'Show reset timeline row',
           popupShowActions: 'Show footer action buttons',
           moveUp: 'Move up',

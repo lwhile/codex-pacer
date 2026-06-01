@@ -26,17 +26,17 @@ export function TrendChart({ data }: TrendChartProps) {
           <AreaChart data={data} height={height} margin={{ top: 12, right: 8, left: 0, bottom: 0 }} width={width}>
             <defs>
               <linearGradient id="valueGradient" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#f59e0b" stopOpacity={0.9} />
-                <stop offset="100%" stopColor="#f59e0b" stopOpacity={0.08} />
+                <stop offset="0%" stopColor="var(--chart-value)" stopOpacity={0.24} />
+                <stop offset="100%" stopColor="var(--chart-value)" stopOpacity={0.03} />
               </linearGradient>
             </defs>
-            <CartesianGrid stroke="rgba(148, 163, 184, 0.14)" vertical={false} />
+            <CartesianGrid stroke="var(--chart-grid)" strokeDasharray="4 6" vertical={false} />
             <XAxis
               dataKey="label"
               axisLine={false}
               tickLine={false}
               minTickGap={24}
-              tick={{ fill: 'rgba(157, 176, 200, 0.76)', fontSize: 12 }}
+              tick={{ fill: 'var(--chart-axis)', fontSize: 12 }}
             />
             <YAxis
               yAxisId="value"
@@ -44,7 +44,7 @@ export function TrendChart({ data }: TrendChartProps) {
               tickLine={false}
               width={60}
               tickMargin={8}
-              tick={{ fill: 'rgba(245, 197, 112, 0.86)', fontSize: 12 }}
+              tick={{ fill: 'var(--chart-value)', fontSize: 12 }}
               tickFormatter={(value) => formatUsd(Number(value), language)}
             />
             <YAxis
@@ -54,17 +54,19 @@ export function TrendChart({ data }: TrendChartProps) {
               tickLine={false}
               width={68}
               tickMargin={10}
-              tick={{ fill: 'rgba(125, 180, 255, 0.86)', fontSize: 12 }}
+              tick={{ fill: 'var(--chart-quota)', fontSize: 12 }}
               tickFormatter={(value) => formatTokenCount(Number(value), language)}
             />
             <Tooltip
+              cursor={{ stroke: 'var(--chart-cursor)', strokeWidth: 1 }}
               contentStyle={{
-                background: 'rgba(7, 13, 24, 0.96)',
-                borderRadius: '16px',
-                border: '1px solid rgba(148, 163, 184, 0.18)',
-                boxShadow: '0 22px 45px rgba(2, 8, 23, 0.32)',
+                background: 'var(--chart-tooltip-surface)',
+                borderRadius: 'var(--analysis-card-radius)',
+                border: '1px solid var(--chart-tooltip-border)',
+                boxShadow: 'var(--chart-tooltip-shadow)',
               }}
-              labelStyle={{ color: '#f8fbff' }}
+              itemStyle={{ color: 'var(--text-primary)' }}
+              labelStyle={{ color: 'var(--text-strong)', fontWeight: 700 }}
               formatter={(value, name) => {
                 const metricValue = typeof value === 'number' ? value : Number(value ?? 0)
                 return [
@@ -79,7 +81,7 @@ export function TrendChart({ data }: TrendChartProps) {
               yAxisId="value"
               type="monotone"
               dataKey="apiValueUsd"
-              stroke="#f6ad25"
+              stroke="var(--chart-value)"
               strokeWidth={2.5}
               fill="url(#valueGradient)"
             />
@@ -87,10 +89,15 @@ export function TrendChart({ data }: TrendChartProps) {
               yAxisId="tokens"
               type="monotone"
               dataKey="totalTokens"
-              stroke="#60a5fa"
+              stroke="var(--chart-quota)"
               strokeWidth={3}
               dot={false}
-              activeDot={{ r: 4, fill: '#dceaff' }}
+              activeDot={{
+                r: 4,
+                fill: 'var(--chart-quota)',
+                stroke: 'var(--surface-panel-strong)',
+                strokeWidth: 2,
+              }}
             />
           </AreaChart>
         )}

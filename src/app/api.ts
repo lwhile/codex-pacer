@@ -360,7 +360,7 @@ export async function resizeMenuBarPopup(height: number) {
   return invokeOrMock('resizeMenuBarPopup', { height }, () => true)
 }
 
-export type MenuBarPopupAction = 'open_dashboard' | 'open_settings' | 'hide' | 'refresh'
+export type MenuBarPopupAction = 'open_dashboard' | 'open_settings' | 'hide' | 'refresh' | 'quit'
 
 export async function handleMenuBarPopupAction(action: MenuBarPopupAction) {
   return invokeOrMock('handleMenuBarPopupAction', { action }, () => true)

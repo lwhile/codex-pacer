@@ -95,10 +95,13 @@ export function ModelShareChart({
                 <PieChart height={height} width={width}>
                   <Tooltip
                     contentStyle={{
-                      background: 'rgba(7, 13, 24, 0.96)',
-                      borderRadius: '16px',
-                      border: '1px solid rgba(148, 163, 184, 0.18)',
+                      background: 'var(--chart-tooltip-surface)',
+                      borderRadius: 'var(--analysis-card-radius)',
+                      border: '1px solid var(--chart-tooltip-border)',
+                      boxShadow: 'var(--chart-tooltip-shadow)',
                     }}
+                    itemStyle={{ color: 'var(--text-primary)' }}
+                    labelStyle={{ color: 'var(--text-strong)', fontWeight: 700 }}
                     formatter={(value) =>
                       mode === 'value'
                         ? formatUsd(coerceMetricValue(value), language)
@@ -116,7 +119,7 @@ export function ModelShareChart({
                     outerRadius={116}
                     minAngle={2}
                     paddingAngle={3}
-                    stroke="rgba(7, 13, 24, 0.92)"
+                    stroke="var(--chart-pie-stroke)"
                     strokeWidth={2}
                     isAnimationActive={false}
                   >

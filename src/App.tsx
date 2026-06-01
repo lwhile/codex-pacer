@@ -434,6 +434,9 @@ function App() {
       <div className="app-frame">
         <aside className="sidebar">
           <div className="brand">
+            <span className="brand-mark" aria-hidden="true">
+              C
+            </span>
             <h1>{PRODUCT_NAME}</h1>
           </div>
 
@@ -481,7 +484,7 @@ function App() {
         </aside>
 
         <main className="main-panel">
-          <section className="hero-panel hero-panel-filters hero-panel-filters--controls-only">
+          <section className="hero-panel dashboard-toolbar hero-panel-filters hero-panel-filters--controls-only">
             <div className="hero-filter-region hero-filter-region--standalone">
               <div className="hero-filter-controls">
                 <div className="pill-strip">
@@ -730,12 +733,13 @@ function App() {
                     activeConversations.map((conversation) => (
                       <button
                         key={conversation.rootSessionId}
+                        aria-pressed={conversation.rootSessionId === selectedRootSessionId}
                         className={`conversation-card ${
                           conversation.rootSessionId === selectedRootSessionId ? 'active' : ''
                         }`}
                         onClick={() => setSelectedRootSessionId(conversation.rootSessionId)}
                         type="button"
-                        >
+                      >
                         <div className="card-topline">
                           <span className="card-id">{conversation.rootSessionId.slice(0, 12)}</span>
                           <span>{formatUsd(conversation.apiValueUsd, language)}</span>

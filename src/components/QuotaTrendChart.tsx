@@ -79,17 +79,17 @@ export function QuotaTrendChart({
             >
               <defs>
                 <linearGradient id="quotaValueGradient" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#f59e0b" stopOpacity={0.84} />
-                  <stop offset="100%" stopColor="#f59e0b" stopOpacity={0.08} />
+                  <stop offset="0%" stopColor="var(--chart-value)" stopOpacity={0.24} />
+                  <stop offset="100%" stopColor="var(--chart-value)" stopOpacity={0.03} />
                 </linearGradient>
               </defs>
-              <CartesianGrid stroke="rgba(148, 163, 184, 0.14)" vertical={false} />
+              <CartesianGrid stroke="var(--chart-grid)" strokeDasharray="4 6" vertical={false} />
               <XAxis
                 dataKey="label"
                 axisLine={false}
                 tickLine={false}
                 minTickGap={20}
-                tick={{ fill: 'rgba(157, 176, 200, 0.76)', fontSize: 12 }}
+                tick={{ fill: 'var(--chart-axis)', fontSize: 12 }}
               />
               <YAxis
                 yAxisId="quota"
@@ -98,7 +98,7 @@ export function QuotaTrendChart({
                 width={54}
                 tickMargin={8}
                 domain={[0, 100]}
-                tick={{ fill: 'rgba(125, 180, 255, 0.88)', fontSize: 12 }}
+                tick={{ fill: 'var(--chart-quota)', fontSize: 12 }}
                 tickFormatter={(value) => formatPercent(Number(value) / 100, language)}
               />
               <YAxis
@@ -108,17 +108,19 @@ export function QuotaTrendChart({
                 tickLine={false}
                 width={68}
                 tickMargin={10}
-                tick={{ fill: 'rgba(245, 197, 112, 0.86)', fontSize: 12 }}
+                tick={{ fill: 'var(--chart-value)', fontSize: 12 }}
                 tickFormatter={(value) => formatUsd(Number(value), language)}
               />
               <Tooltip
+                cursor={{ stroke: 'var(--chart-cursor)', strokeWidth: 1 }}
                 contentStyle={{
-                  background: 'rgba(7, 13, 24, 0.96)',
-                  borderRadius: '16px',
-                  border: '1px solid rgba(148, 163, 184, 0.18)',
-                  boxShadow: '0 22px 45px rgba(2, 8, 23, 0.32)',
+                  background: 'var(--chart-tooltip-surface)',
+                  borderRadius: 'var(--analysis-card-radius)',
+                  border: '1px solid var(--chart-tooltip-border)',
+                  boxShadow: 'var(--chart-tooltip-shadow)',
                 }}
-                labelStyle={{ color: '#f8fbff' }}
+                itemStyle={{ color: 'var(--text-primary)' }}
+                labelStyle={{ color: 'var(--text-strong)', fontWeight: 700 }}
                 formatter={(value, name) => {
                   const numericValue = typeof value === 'number' ? value : Number(value ?? 0)
                   if (name === 'remainingPercent') {
@@ -137,7 +139,7 @@ export function QuotaTrendChart({
                 yAxisId="value"
                 type="monotone"
                 dataKey="cumulativeApiValueUsd"
-                stroke="#f6ad25"
+                stroke="var(--chart-value)"
                 strokeWidth={2.25}
                 fill="url(#quotaValueGradient)"
               />
@@ -145,10 +147,15 @@ export function QuotaTrendChart({
                 yAxisId="quota"
                 type="monotone"
                 dataKey="remainingPercent"
-                stroke="#60a5fa"
+                stroke="var(--chart-quota)"
                 strokeWidth={3}
                 dot={false}
-                activeDot={{ r: 4, fill: '#dceaff' }}
+                activeDot={{
+                  r: 4,
+                  fill: 'var(--chart-quota)',
+                  stroke: 'var(--surface-panel-strong)',
+                  strokeWidth: 2,
+                }}
               />
             </ComposedChart>
           )
