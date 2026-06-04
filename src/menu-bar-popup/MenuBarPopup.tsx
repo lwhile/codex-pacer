@@ -18,6 +18,7 @@ import type {
   MenuBarPopupQuotaSnapshot,
   MenuBarPopupSnapshot,
   MenuBarPopupSuggestedSpeed,
+  QuotaChartMeasure,
 } from '../app/types'
 import type { TranslationSet } from '../app/i18n'
 import { useI18n } from '../app/useI18n'
@@ -67,6 +68,10 @@ function computeQuotaPaceStatus(quota: MenuBarPopupQuotaSnapshot | null): PaceSt
 
 function clampPercent(value: number) {
   return Math.max(0, Math.min(100, Math.round(value)))
+}
+
+function popupQuotaChartAriaLabel(measure: QuotaChartMeasure, t: TranslationSet) {
+  return measure === 'used_percent' ? t.popup.sevenDayQuotaUsageChart : t.popup.sevenDayRemainingQuotaChart
 }
 
 function measuredPopupHeight(panel: HTMLElement) {
@@ -322,13 +327,13 @@ export function MenuBarPopup() {
             />
             <div className="popup-divider" />
             <PopupSevenDayUsageChart
-              ariaLabel={t.popup.sevenDayUsageChart}
+              ariaLabel={popupQuotaChartAriaLabel(snapshot.menuBarPopupQuotaChartMeasure, t)}
               className="popup-trend-band"
               compact
               data={snapshot.quotaTrend7d}
               fetchedAt={snapshot.liveQuotaFetchedAt ?? snapshot.fetchedAt}
+              measure={snapshot.menuBarPopupQuotaChartMeasure}
               quota={snapshot.quota7d}
-              speed={snapshot.suggestedSpeed7d}
             />
             <div className="popup-divider" />
             <PopupValueSection snapshot={snapshot} language={language} t={t} />

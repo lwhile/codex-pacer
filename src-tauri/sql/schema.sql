@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS sync_settings (
   menu_bar_speed_fast_emoji TEXT NOT NULL DEFAULT '🔥',
   menu_bar_speed_slow_emoji TEXT NOT NULL DEFAULT '🐢',
   menu_bar_popup_enabled INTEGER NOT NULL DEFAULT 1,
+  menu_bar_popup_quota_chart_measure TEXT NOT NULL DEFAULT 'remaining_percent',
   menu_bar_popup_modules TEXT NOT NULL DEFAULT '["api_value","scan_freshness"]',
   menu_bar_popup_show_reset_timeline INTEGER NOT NULL DEFAULT 1,
   menu_bar_popup_show_actions INTEGER NOT NULL DEFAULT 1,

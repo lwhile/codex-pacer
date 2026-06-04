@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 
 const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)))
 const popupSource = readFileSync(join(repoRoot, 'src/menu-bar-popup/MenuBarPopup.tsx'), 'utf8')
+const popupChartSource = readFileSync(join(repoRoot, 'src/components/PopupSevenDayUsageChart.tsx'), 'utf8')
 const mainSource = readFileSync(join(repoRoot, 'src/main.tsx'), 'utf8')
 const cssSource = readFileSync(join(repoRoot, 'src/styles.css'), 'utf8')
 const i18nSource = readFileSync(join(repoRoot, 'src/app/i18n.ts'), 'utf8')
@@ -39,6 +40,18 @@ assert.match(
   popupSource,
   /<PopupSevenDayUsageChart[\s\S]*className="popup-trend-band"/,
   'menu bar popup should keep the 7-day chart as a compact trend band',
+)
+
+assert.doesNotMatch(
+  popupChartSource,
+  /currentValueLabel|currentValueBadgePlacement|popup-seven-day-speed-badge/,
+  'popup quota chart should not render a floating current-percent badge in either quota measure',
+)
+
+assert.doesNotMatch(
+  cssSource,
+  /\.popup-seven-day-speed-badge/,
+  'popup quota chart styles should not keep unused current-percent badge rules',
 )
 
 assert.match(

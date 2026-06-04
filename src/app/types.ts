@@ -12,6 +12,7 @@ export type OverviewBucket =
 export type ShareMode = 'value' | 'tokens'
 export type ShareDimension = 'model' | 'composition'
 export type AppView = 'overview' | 'conversations'
+export type QuotaChartMeasure = 'remaining_percent' | 'used_percent'
 export type MenuBarPopupModuleId =
   | 'api_value'
   | 'token_count'
@@ -39,6 +40,7 @@ export interface EditableSyncSettings {
   menuBarSpeedFastEmoji: string
   menuBarSpeedSlowEmoji: string
   menuBarPopupEnabled: boolean
+  menuBarPopupQuotaChartMeasure: QuotaChartMeasure
   menuBarPopupModules: MenuBarPopupModuleId[]
   menuBarPopupShowResetTimeline: boolean
   menuBarPopupShowActions: boolean
@@ -135,6 +137,7 @@ export interface MenuBarPopupSnapshot {
   payoffRatio: number
   lastScanCompletedAt: string | null
   liveQuotaFetchedAt: string | null
+  menuBarPopupQuotaChartMeasure: QuotaChartMeasure
   visibleModules: MenuBarPopupModuleId[]
   showResetTimeline: boolean
   showActions: boolean
