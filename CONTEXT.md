@@ -60,6 +60,10 @@ _Avoid_: Module card, widget, tile
 A compact trend band in the Menu Bar Popup that gives immediate pacing context for quota usage. It supports quick status reading and does not replace the Dashboard's deeper quota analysis.
 _Avoid_: Dashboard chart, exploration chart, analytics chart
 
+**Popup Quota Chart Measure**:
+The selected quota measure used only by the Popup Quota Chart. Remaining quota trends downward as Codex Usage consumes the window, while quota usage trends upward as the same consumption accumulates.
+_Avoid_: Visual direction toggle, inverted remaining quota, flipped chart
+
 **No Quota Data**:
 A state where Codex Pacer cannot currently read Codex quota information. The Menu Bar Popup keeps its quota sections visible and shows an empty track with explicit no-data copy.
 _Avoid_: Hidden quota section, full error card

@@ -1,5 +1,5 @@
 import { formatUsd } from '../app/format'
-import type { MenuBarPopupQuotaSnapshot, MenuBarPopupSuggestedSpeed, QuotaTrendPoint } from '../app/types'
+import type { MenuBarPopupQuotaSnapshot, QuotaChartMeasure, QuotaTrendPoint } from '../app/types'
 import { useI18n } from '../app/useI18n'
 
 interface PopupSevenDayUsageChartProps {
@@ -8,8 +8,8 @@ interface PopupSevenDayUsageChartProps {
   data: QuotaTrendPoint[]
   fetchedAt: string | null
   compact?: boolean
+  measure: QuotaChartMeasure
   quota: MenuBarPopupQuotaSnapshot | null
-  speed: MenuBarPopupSuggestedSpeed | null
 }
 
 interface ValuePoint {
@@ -35,8 +35,8 @@ export function PopupSevenDayUsageChart({
   data,
   fetchedAt,
   compact = false,
+  measure,
   quota,
-  speed,
 }: PopupSevenDayUsageChartProps) {
   const { language } = useI18n()
   const dataTimes = data
@@ -50,12 +50,14 @@ export function PopupSevenDayUsageChart({
   const safeWindowEnd = windowEnd > windowStart ? windowEnd : windowStart + SEVEN_DAYS_MS
   const currentTime = clamp(fallbackCurrent, windowStart, safeWindowEnd)
 
-  const valuePoints = buildValuePoints(data, quota, currentTime, windowStart, safeWindowEnd)
+  const valuePoints = buildValuePoints(data, quota, currentTime, windowStart, safeWindowEnd, measure)
   const plotPoints = valuePoints.map((point) => toPlotPoint(point, windowStart, safeWindowEnd))
   const actualPath = buildSmoothPath(plotPoints)
   const areaPath = buildAreaPath(plotPoints)
-  const referenceStart = toPlotPoint({ time: windowStart, value: 100 }, windowStart, safeWindowEnd)
-  const referenceEnd = toPlotPoint({ time: safeWindowEnd, value: 0 }, windowStart, safeWindowEnd)
+  const referenceStartValue = measure === 'used_percent' ? 0 : 100
+  const referenceEndValue = measure === 'used_percent' ? 100 : 0
+  const referenceStart = toPlotPoint({ time: windowStart, value: referenceStartValue }, windowStart, safeWindowEnd)
+  const referenceEnd = toPlotPoint({ time: safeWindowEnd, value: referenceEndValue }, windowStart, safeWindowEnd)
   const currentPoint = plotPoints.find((point) => point.time === currentTime) ?? plotPoints[plotPoints.length - 1] ?? null
   const apiValueUsd = getSevenDayApiValue(data, windowStart, currentTime)
   const dayLines = Array.from({ length: 8 }, (_, index) => {
@@ -74,16 +76,6 @@ export function PopupSevenDayUsageChart({
         .filter(Boolean)
         .join(' ')}
     >
-      {speed ? (
-        <div className={`popup-seven-day-speed-badge popup-seven-day-speed-badge--${speed.status}`}>
-          {!compact && speed.emoji ? (
-            <span aria-hidden="true" className="popup-seven-day-speed-emoji">
-              {speed.emoji}
-            </span>
-          ) : null}
-          <strong>{speed.displayValue}</strong>
-        </div>
-      ) : null}
       <div className="popup-seven-day-value-badge">
         {!compact ? (
           <span aria-hidden="true" className="popup-seven-day-badge-emoji">
@@ -141,28 +133,38 @@ function buildValuePoints(
   currentTime: number,
   windowStart: number,
   windowEnd: number,
+  measure: QuotaChartMeasure,
 ) {
   const byMinute = new Map<number, ValuePoint>()
 
   for (const point of data) {
     const time = toTimestamp(point.timestamp)
-    if (time === null || time < windowStart || time > windowEnd || point.remainingPercent === null) continue
-    byMinute.set(roundToMinute(time), { time: roundToMinute(time), value: clamp(point.remainingPercent, 0, 100) })
+    const value = trendValueForMeasure(point, measure)
+    if (time === null || time < windowStart || time > windowEnd || value === null) continue
+    byMinute.set(roundToMinute(time), { time: roundToMinute(time), value: clamp(value, 0, 100) })
   }
 
   if (quota) {
     byMinute.set(roundToMinute(currentTime), {
       time: roundToMinute(currentTime),
-      value: clamp(quota.remainingPercent, 0, 100),
+      value: clamp(quotaValueForMeasure(quota, measure), 0, 100),
     })
   }
 
   const points = [...byMinute.values()].sort((left, right) => left.time - right.time)
   if (points.length > 0 && points[0].time > windowStart) {
-    points.unshift({ time: windowStart, value: 100 })
+    points.unshift({ time: windowStart, value: measure === 'used_percent' ? 0 : 100 })
   }
 
   return points
+}
+
+function trendValueForMeasure(point: QuotaTrendPoint, measure: QuotaChartMeasure) {
+  return measure === 'used_percent' ? point.usedPercent : point.remainingPercent
+}
+
+function quotaValueForMeasure(quota: MenuBarPopupQuotaSnapshot, measure: QuotaChartMeasure) {
+  return measure === 'used_percent' ? quota.usedPercent : quota.remainingPercent
 }
 
 function getSevenDayApiValue(data: QuotaTrendPoint[], windowStart: number, currentTime: number) {

@@ -266,6 +266,16 @@ pub(super) fn ensure_sync_settings_schema(conn: &Connection) -> rusqlite::Result
 
     if !column_names
         .iter()
+        .any(|name| name == "menu_bar_popup_quota_chart_measure")
+    {
+        conn.execute(
+      "ALTER TABLE sync_settings ADD COLUMN menu_bar_popup_quota_chart_measure TEXT NOT NULL DEFAULT 'remaining_percent'",
+      [],
+    )?;
+    }
+
+    if !column_names
+        .iter()
         .any(|name| name == "menu_bar_popup_show_reset_timeline")
     {
         conn.execute(
@@ -336,7 +346,8 @@ pub fn get_sync_settings(conn: &Connection) -> rusqlite::Result<SyncSettings> {
            menu_bar_speed_show_emoji, menu_bar_speed_fast_threshold_percent,
            menu_bar_speed_slow_threshold_percent, menu_bar_speed_healthy_emoji,
            menu_bar_speed_fast_emoji, menu_bar_speed_slow_emoji,
-           menu_bar_popup_enabled, menu_bar_popup_modules,
+           menu_bar_popup_enabled, menu_bar_popup_quota_chart_measure,
+           menu_bar_popup_modules,
            menu_bar_popup_show_reset_timeline, menu_bar_popup_show_actions,
            last_scan_started_at, last_scan_completed_at, updated_at
     FROM sync_settings
@@ -363,18 +374,19 @@ pub fn get_sync_settings(conn: &Connection) -> rusqlite::Result<SyncSettings> {
                 menu_bar_speed_fast_emoji: row.get(15)?,
                 menu_bar_speed_slow_emoji: row.get(16)?,
                 menu_bar_popup_enabled: i64_to_bool(row.get::<_, i64>(17)?),
-                menu_bar_popup_modules: deserialize_menu_bar_popup_modules(row.get(18)?),
-                menu_bar_popup_show_reset_timeline: i64_to_bool(row.get::<_, i64>(19)?),
-                menu_bar_popup_show_actions: i64_to_bool(row.get::<_, i64>(20)?),
+                menu_bar_popup_quota_chart_measure: row.get(18)?,
+                menu_bar_popup_modules: deserialize_menu_bar_popup_modules(row.get(19)?),
+                menu_bar_popup_show_reset_timeline: i64_to_bool(row.get::<_, i64>(20)?),
+                menu_bar_popup_show_actions: i64_to_bool(row.get::<_, i64>(21)?),
             };
             let scan_state = SyncScanState {
-                last_scan_started_at: row.get(21)?,
-                last_scan_completed_at: row.get(22)?,
+                last_scan_started_at: row.get(22)?,
+                last_scan_completed_at: row.get(23)?,
             };
             Ok(SyncSettings::from_editable(
                 editable,
                 scan_state,
-                row.get(23)?,
+                row.get(24)?,
             ))
         },
     )
@@ -398,11 +410,12 @@ pub fn save_sync_settings(
       menu_bar_speed_show_emoji, menu_bar_speed_fast_threshold_percent,
       menu_bar_speed_slow_threshold_percent, menu_bar_speed_healthy_emoji,
       menu_bar_speed_fast_emoji, menu_bar_speed_slow_emoji,
-      menu_bar_popup_enabled, menu_bar_popup_modules,
+      menu_bar_popup_enabled, menu_bar_popup_quota_chart_measure,
+      menu_bar_popup_modules,
       menu_bar_popup_show_reset_timeline, menu_bar_popup_show_actions,
       updated_at
     )
-    VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+    VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
     ON CONFLICT(singleton_id) DO UPDATE SET
       codex_home = excluded.codex_home,
       auto_scan_enabled = excluded.auto_scan_enabled,
@@ -422,6 +435,7 @@ pub fn save_sync_settings(
       menu_bar_speed_fast_emoji = excluded.menu_bar_speed_fast_emoji,
       menu_bar_speed_slow_emoji = excluded.menu_bar_speed_slow_emoji,
       menu_bar_popup_enabled = excluded.menu_bar_popup_enabled,
+      menu_bar_popup_quota_chart_measure = excluded.menu_bar_popup_quota_chart_measure,
       menu_bar_popup_modules = excluded.menu_bar_popup_modules,
       menu_bar_popup_show_reset_timeline = excluded.menu_bar_popup_show_reset_timeline,
       menu_bar_popup_show_actions = excluded.menu_bar_popup_show_actions,
@@ -446,6 +460,7 @@ pub fn save_sync_settings(
       settings.menu_bar_speed_fast_emoji,
       settings.menu_bar_speed_slow_emoji,
       bool_to_i64(settings.menu_bar_popup_enabled),
+      settings.menu_bar_popup_quota_chart_measure,
       serialize_menu_bar_popup_modules(&settings.menu_bar_popup_modules),
       bool_to_i64(settings.menu_bar_popup_show_reset_timeline),
       bool_to_i64(settings.menu_bar_popup_show_actions),

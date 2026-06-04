@@ -9,6 +9,7 @@ import type {
   LiveRateLimitSnapshot,
   MenuBarPopupModuleId,
   OverviewBucket,
+  QuotaChartMeasure,
   SubscriptionProfile,
   SyncSettings,
 } from '../app/types'
@@ -87,6 +88,7 @@ function toEditableSyncSettings(settings: SyncSettings | null): EditableSyncSett
     menuBarSpeedFastEmoji: settings.menuBarSpeedFastEmoji,
     menuBarSpeedSlowEmoji: settings.menuBarSpeedSlowEmoji,
     menuBarPopupEnabled: settings.menuBarPopupEnabled,
+    menuBarPopupQuotaChartMeasure: settings.menuBarPopupQuotaChartMeasure,
     menuBarPopupModules: settings.menuBarPopupModules,
     menuBarPopupShowResetTimeline: settings.menuBarPopupShowResetTimeline,
     menuBarPopupShowActions: settings.menuBarPopupShowActions,
@@ -163,6 +165,11 @@ export function SettingsPanel({
     { value: 'live_quota_freshness', label: t.popup.modules.liveQuotaFreshness },
     { value: 'payoff_ratio', label: t.popup.modules.payoffRatio },
     { value: 'conversation_count', label: t.popup.modules.conversationCount },
+  ]
+
+  const popupQuotaChartMeasureOptions: Array<{ value: QuotaChartMeasure; label: string }> = [
+    { value: 'remaining_percent', label: t.settings.sections.menuBar.popupQuotaChartRemaining },
+    { value: 'used_percent', label: t.settings.sections.menuBar.popupQuotaChartUsed },
   ]
 
   function togglePopupModule(moduleId: MenuBarPopupModuleId, enabled: boolean) {
@@ -650,6 +657,29 @@ export function SettingsPanel({
                     )
                   }
                 />
+
+                <label className="field">
+                  <span>{t.settings.sections.menuBar.popupQuotaChart}</span>
+                  <select
+                    value={draftSync.menuBarPopupQuotaChartMeasure}
+                    onChange={(event) =>
+                      setDraftSync((current) =>
+                        current
+                          ? {
+                              ...current,
+                              menuBarPopupQuotaChartMeasure: event.target.value as QuotaChartMeasure,
+                            }
+                          : current,
+                      )
+                    }
+                  >
+                    {popupQuotaChartMeasureOptions.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
 
                 <div className="field popup-module-editor">
                   <span>{t.settings.sections.menuBar.popupModules}</span>

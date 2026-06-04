@@ -145,6 +145,8 @@ export type TranslationSet = {
     speedTitle: string
     speedHint: string
     sevenDayUsageChart: string
+    sevenDayRemainingQuotaChart: string
+    sevenDayQuotaUsageChart: string
     quota: {
       fiveHour: string
       sevenDay: string
@@ -238,6 +240,9 @@ export type TranslationSet = {
         speedEmojiNote: string
         popupEnabled: string
         popupEnabledNote: string
+        popupQuotaChart: string
+        popupQuotaChartRemaining: string
+        popupQuotaChartUsed: string
         popupModules: string
         popupModulesNote: string
         popupShowResetTimeline: string
@@ -413,6 +418,8 @@ const translations: Record<AppLanguage, TranslationSet> = {
       speedTitle: '7天节奏',
       speedHint: '100% = 额度消耗与时间同步；低于 100% 偏快，高于 100% 偏慢',
       sevenDayUsageChart: '7 天使用情况折线图',
+      sevenDayRemainingQuotaChart: '7 天剩余额度曲线',
+      sevenDayQuotaUsageChart: '7 天已用额度曲线',
       quota: {
         fiveHour: '5 小时额度',
         sevenDay: '7 天额度',
@@ -506,6 +513,9 @@ const translations: Record<AppLanguage, TranslationSet> = {
           speedEmojiNote: '可输入任意短 emoji 或符号，建议保持简短以避免托盘拥挤。',
           popupEnabled: '启用托盘弹窗',
           popupEnabledNote: '左键点击托盘项目时，弹出一个紧凑面板展示额度和关键信息。',
+          popupQuotaChart: '弹窗额度曲线',
+          popupQuotaChartRemaining: '剩余额度',
+          popupQuotaChartUsed: '已用额度',
           popupModules: '弹窗附加模块',
           popupModulesNote: '核心额度信息始终显示；这里可控制附加详情行的显示与顺序。',
           popupShowResetTimeline: '显示重置时间条',
@@ -674,6 +684,8 @@ const translations: Record<AppLanguage, TranslationSet> = {
       speedTitle: '7D pace',
       speedHint: '100% = quota and time are aligned; below 100% is faster, above 100% is slower',
       sevenDayUsageChart: '7-day usage line chart',
+      sevenDayRemainingQuotaChart: '7-day remaining quota chart',
+      sevenDayQuotaUsageChart: '7-day quota usage chart',
       quota: {
         fiveHour: '5h quota',
         sevenDay: '7d quota',
@@ -767,6 +779,9 @@ const translations: Record<AppLanguage, TranslationSet> = {
           speedEmojiNote: 'Any short emoji or symbol works, but shorter values keep the tray cleaner.',
           popupEnabled: 'Enable tray popup',
           popupEnabledNote: 'Left-clicking the tray item opens a compact quota popup with the most important metrics.',
+          popupQuotaChart: 'Popup quota chart',
+          popupQuotaChartRemaining: 'Remaining quota',
+          popupQuotaChartUsed: 'Quota usage',
           popupModules: 'Popup secondary modules',
           popupModulesNote: 'Core quota information always stays visible; use this list to control supporting detail rows and their order.',
           popupShowResetTimeline: 'Show reset timeline row',

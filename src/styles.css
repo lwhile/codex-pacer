@@ -1147,7 +1147,6 @@ button:disabled:hover {
   min-height: 106px;
 }
 
-.popup-seven-day-speed-badge,
 .popup-seven-day-value-badge {
   position: absolute;
   z-index: 1;
@@ -1163,18 +1162,12 @@ button:disabled:hover {
   backdrop-filter: blur(12px);
 }
 
-.popup-seven-day-speed-badge {
-  top: 10px;
-  right: 12px;
-}
-
 .popup-seven-day-value-badge {
   bottom: 11px;
   left: 12px;
   border-color: rgba(200, 126, 81, 0.22);
 }
 
-.popup-seven-day-speed-badge strong,
 .popup-seven-day-value-badge strong {
   color: var(--popup-text);
   font-size: 0.78rem;
@@ -1182,19 +1175,6 @@ button:disabled:hover {
   font-variant-numeric: tabular-nums;
 }
 
-.popup-seven-day-speed-badge--fast {
-  color: var(--popup-warn);
-}
-
-.popup-seven-day-speed-badge--healthy {
-  color: var(--popup-accent-strong);
-}
-
-.popup-seven-day-speed-badge--slow {
-  color: #5e6390;
-}
-
-.popup-seven-day-speed-emoji,
 .popup-seven-day-badge-emoji {
   font-size: 0.86rem;
   line-height: 1;

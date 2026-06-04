@@ -329,6 +329,9 @@ fn normalize_editable_sync_settings(payload: EditableSyncSettings) -> EditableSy
             "🐢",
         ),
         menu_bar_popup_enabled: payload.menu_bar_popup_enabled,
+        menu_bar_popup_quota_chart_measure: normalize_menu_bar_popup_quota_chart_measure(
+            &payload.menu_bar_popup_quota_chart_measure,
+        ),
         menu_bar_popup_modules: normalize_menu_bar_popup_modules(&payload.menu_bar_popup_modules),
         menu_bar_popup_show_reset_timeline: payload.menu_bar_popup_show_reset_timeline,
         menu_bar_popup_show_actions: payload.menu_bar_popup_show_actions,
@@ -546,6 +549,13 @@ fn normalize_menu_bar_speed_emoji(value: &str, fallback: &str) -> String {
         fallback.to_string()
     } else {
         trimmed.chars().take(4).collect()
+    }
+}
+
+fn normalize_menu_bar_popup_quota_chart_measure(measure: &str) -> String {
+    match measure {
+        "remaining_percent" | "used_percent" => measure.to_string(),
+        _ => "remaining_percent".to_string(),
     }
 }
 
@@ -854,6 +864,9 @@ fn build_menu_bar_popup_snapshot(
         live_quota_fetched_at: live_rate_limits
             .as_ref()
             .map(|snapshot| snapshot.fetched_at.clone()),
+        menu_bar_popup_quota_chart_measure: normalize_menu_bar_popup_quota_chart_measure(
+            &settings.menu_bar_popup_quota_chart_measure,
+        ),
         visible_modules: normalize_menu_bar_popup_modules(&settings.menu_bar_popup_modules),
         show_reset_timeline: settings.menu_bar_popup_show_reset_timeline,
         show_actions: settings.menu_bar_popup_show_actions,
